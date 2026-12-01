@@ -1,0 +1,45 @@
+# A read-only account for k8s-readonly-audit. Apply it as a cluster administrator, then create a short-lived token:
+#
+#   kubectl apply -f rbac/readonly-auditor.yaml
+#   kubectl -n kube-system create token readonly-auditor --duration=4h
+#
+# The role cannot read Secrets at all. The report then lists secrets under "Not reviewed", which is fine:
+# the tool only ever lists their names and types. Remove everything again with:
+#
+#   kubectl delete -f rbac/readonly-auditor.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: readonly-auditor
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: readonly-auditor
+rules:
+  - apiGroups: [""]
+    resources: [namespaces, nodes, pods, services, serviceaccounts, configmaps]
+    verbs: [get, list]
+  - apiGroups: [""]
+    resources: [pods/log]          # only used with --logs; delete this rule if you will not use it
+    verbs: [get]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses, networkpolicies]
+    verbs: [get, list]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles, rolebindings, clusterroles, clusterrolebindings]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: readonly-auditor
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: readonly-auditor
+subjects:
+  - kind: ServiceAccount
+    name: readonly-auditor
+    namespace: kube-system

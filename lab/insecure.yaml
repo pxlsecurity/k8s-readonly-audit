@@ -1,0 +1,179 @@
+# Deliberately insecure objects for trying k8s-readonly-audit. Apply to a throwaway cluster only (see lab/README.md).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shop
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: payments
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: shop-config
+  namespace: shop
+data:
+  LOG_LEVEL: info
+  DB_PASSWORD: lab-Sup3rS3cret-2026
+  application.properties: |
+    server.port=8080
+    spring.datasource.url=postgresql://shop:lab-pg-pass-771@db.shop.svc:5432/shop
+    payment.api_key=lab_sk_7f3a9c21d4e8aa01
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: shop
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: web}}
+  template:
+    metadata: {labels: {app: web}}
+    spec:
+      containers:
+        - name: web
+          image: busybox
+          command: ["sh", "-c", "echo starting; echo 'connecting with password=lab-Sup3rS3cret-2026'; echo 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJsYWIifQ.c2lnbmF0dXJlLWxhYg'; sleep 86400"]
+          env:
+            - {name: API_TOKEN, value: "lab-token-93b1c07d55e2"}
+            - {name: LOG_LEVEL, value: "debug"}
+          ports: [{containerPort: 8080, hostPort: 18080}]
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: node-agent
+  namespace: shop
+spec:
+  selector: {matchLabels: {app: node-agent}}
+  template:
+    metadata: {labels: {app: node-agent}}
+    spec:
+      hostNetwork: true
+      hostPID: true
+      containers:
+        - name: agent
+          image: busybox:1.36
+          command: ["sleep", "86400"]
+          securityContext: {privileged: true}
+          volumeMounts: [{name: root, mountPath: /host}]
+        - name: sidecar
+          image: busybox:1.36
+          command: ["sleep", "86400"]
+          securityContext: {capabilities: {add: ["SYS_ADMIN", "NET_BIND_SERVICE"]}}
+      volumes:
+        - {name: root, hostPath: {path: /}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: payments
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: api}}
+  template:
+    metadata: {labels: {app: api}}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 10001}
+      containers:
+        - name: api
+          image: busybox:1.36
+          command: ["sleep", "86400"]
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}
+          resources: {limits: {memory: 32Mi, cpu: 50m}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: payments
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-public
+  namespace: shop
+spec:
+  type: NodePort
+  selector: {app: web}
+  ports: [{port: 80, targetPort: 8080, nodePort: 30080}]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: web
+  namespace: shop
+spec:
+  rules:
+    - host: shop.lab.example
+      http:
+        paths:
+          - {path: /, pathType: Prefix, backend: {service: {name: web-public, port: {number: 80}}}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: lab-ci-is-admin
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: cluster-admin}
+subjects:
+  - {kind: ServiceAccount, name: ci-deployer, namespace: shop}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: lab-read-everything
+rules:
+  - {apiGroups: ["*"], resources: ["*"], verbs: ["*"]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: lab-anonymous-view
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: view}
+subjects:
+  - {apiGroup: rbac.authorization.k8s.io, kind: Group, name: "system:unauthenticated"}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: lab-default-everything
+  namespace: shop
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: lab-read-everything}
+subjects:
+  - {kind: ServiceAccount, name: default, namespace: shop}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: lab-secret-reader
+  namespace: shop
+rules:
+  - {apiGroups: [""], resources: ["secrets"], verbs: ["get", "list"]}
+  - {apiGroups: [""], resources: ["pods/exec"], verbs: ["create"]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: lab-support-secrets
+  namespace: shop
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: lab-secret-reader}
+subjects:
+  - {apiGroup: rbac.authorization.k8s.io, kind: User, name: support@lab.example}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: db
+  namespace: shop
+stringData:
+  password: lab-this-value-must-never-appear-in-output

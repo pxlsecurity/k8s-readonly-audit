@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "k8s-readonly-audit"
+version = "1.0.0"
+description = "A Kubernetes security review that only reads, and never stores secret values"
+readme = "README.md"
+requires-python = ">=3.8"
+license = {text = "MIT"}
+authors = [{name = "PXLSec", email = "hello@pxlsec.com"}]
+keywords = ["security", "kubernetes", "audit", "rbac", "penetration-testing", "read-only"]
+
+[project.urls]
+Homepage = "https://pxlsec.com/"
+
+[project.scripts]
+k8s-readonly-audit = "k8s_readonly_audit.cli:main"
+
+[tool.setuptools]
+packages = ["k8s_readonly_audit"]

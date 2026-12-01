@@ -1,0 +1,327 @@
+"""The checks. Each one reads the sanitised snapshot and returns findings."""
+
+import re
+from collections import defaultdict
+
+SEVERITIES = ["critical", "high", "medium", "low", "info"]
+SYSTEM_NAMESPACES = {"kube-system", "kube-public", "kube-node-lease"}
+DEFAULT_PUBLIC_ROLES = {"system:public-info-viewer", "system:discovery", "system:basic-user",
+                        "system:service-account-issuer-discovery", "system:openshift:public-info-viewer"}
+DANGEROUS_CAPS = {"SYS_ADMIN", "NET_ADMIN", "SYS_PTRACE", "SYS_MODULE", "DAC_READ_SEARCH", "DAC_OVERRIDE", "SYS_RAWIO",
+                  "NET_RAW", "SYS_CHROOT", "BPF", "ALL"}
+SENSITIVE_HOST_PATHS = re.compile(r"^(/|/etc(/.*)?|/root(/.*)?|/proc(/.*)?|/sys(/.*)?|/var/lib/kubelet(/.*)?|"
+                                  r"/var/lib/docker(/.*)?|/var/lib/containerd(/.*)?|/var/run/docker\.sock|"
+                                  r"/run/docker\.sock|/run/containerd(/.*)?|/var/run/containerd(/.*)?|"
+                                  r"/var/run/crio(/.*)?|/etc/kubernetes(/.*)?|/var/lib/etcd(/.*)?|/home(/.*)?)$")
+
+
+def finding(check, severity, title, why, fix, items):
+    return {"id": check, "severity": severity, "title": title, "why": why, "fix": fix, "items": sorted(set(items))}
+
+
+def workload(pod):
+    """deployment/ns/name style label for the thing that owns a pod."""
+    owners = pod.get("owner") or []
+    if not owners:
+        return f"{pod['namespace']}/Pod/{pod['name']}"
+    kind, name = owners[0]["kind"], owners[0]["name"]
+    if kind == "ReplicaSet":
+        kind, name = "Deployment", re.sub(r"-[a-z0-9]{6,10}$", "", name)
+    elif kind == "Job":
+        name = re.sub(r"-\d{6,}$", "", name)
+    return f"{pod['namespace']}/{kind}/{name}"
+
+
+def _subject(subject):
+    if subject["kind"] == "ServiceAccount":
+        return f"ServiceAccount {subject.get('namespace') or '?'}/{subject['name']}"
+    return f"{subject['kind']} {subject['name']}"
+
+
+def _is_system_subject(subject):
+    name = subject["name"]
+    if subject["kind"] == "ServiceAccount":
+        return subject.get("namespace") in SYSTEM_NAMESPACES
+    return name.startswith("system:") and name not in ("system:anonymous", "system:unauthenticated",
+                                                       "system:authenticated", "system:serviceaccounts")
+
+
+def _grants(rule, verbs, resources):
+    verb_ok = "*" in rule["verbs"] or any(v in rule["verbs"] for v in verbs)
+    res = rule["resources"]
+    res_ok = "*" in res or any(r in res for r in resources)
+    return verb_ok and res_ok
+
+
+def check_rbac(snap, include_system):
+    res = snap["resources"]
+    roles = {("ClusterRole", "", r["name"]): r for r in res.get("clusterroles", [])}
+    roles.update({("Role", r["namespace"], r["name"]): r for r in res.get("roles", [])})
+    bindings = [dict(b, scope="cluster") for b in res.get("clusterrolebindings", [])] + \
+               [dict(b, scope=b["namespace"]) for b in res.get("rolebindings", [])]
+    out = []
+    admins, anonymous, everyone, wildcard, secret_readers, escalators, default_sa = [], [], [], [], [], [], []
+    for binding in bindings:
+        ref = binding["roleRef"]
+        role = roles.get((ref["kind"], "" if ref["kind"] == "ClusterRole" else binding["namespace"], ref["name"]))
+        where = "the whole cluster" if binding["scope"] == "cluster" else f"namespace {binding['scope']}"
+        for subject in binding["subjects"]:
+            label = f"{_subject(subject)} -> {ref['kind']} {ref['name']} in {where} (binding {binding['name']})"
+            system = _is_system_subject(subject)
+            if subject["name"] in ("system:anonymous", "system:unauthenticated") and ref["name"] not in DEFAULT_PUBLIC_ROLES:
+                anonymous.append(label)
+                continue
+            if subject["name"] in ("system:authenticated", "system:serviceaccounts") and ref["name"] not in DEFAULT_PUBLIC_ROLES:
+                everyone.append(label)
+            if ref["name"] == "cluster-admin" and binding["scope"] == "cluster" and (include_system or not system) \
+                    and subject["name"] != "system:masters":
+                admins.append(label)
+            if subject["kind"] == "ServiceAccount" and subject["name"] == "default" and (include_system or not system):
+                default_sa.append(label)
+            if role is None or (system and not include_system) or ref["name"].startswith("system:") and not include_system:
+                continue
+            for rule in role["rules"]:
+                if "*" in rule["verbs"] and "*" in rule["resources"] and ref["name"] != "cluster-admin":
+                    wildcard.append(label)
+                if _grants(rule, ("get", "list", "watch"), ("secrets",)) and not rule["resourceNames"] \
+                        and ref["name"] != "cluster-admin":
+                    secret_readers.append(label)
+                if any(v in rule["verbs"] for v in ("escalate", "bind", "impersonate")) or \
+                        _grants(rule, ("create",), ("serviceaccounts/token", "pods/exec", "pods/attach")) or \
+                        _grants(rule, ("get", "create"), ("nodes/proxy",)):
+                    if ref["name"] not in ("cluster-admin", "admin", "edit"):
+                        escalators.append(label)
+    if anonymous:
+        out.append(finding("RBAC-01", "critical", "Permissions granted to callers who have not signed in",
+                           "Anyone who can reach the API server gets these permissions without any credentials.",
+                           "Delete these bindings. Nothing outside the default discovery roles should be bound to "
+                           "system:anonymous or system:unauthenticated.", anonymous))
+    if everyone:
+        out.append(finding("RBAC-02", "high", "Permissions granted to every signed-in account or every service account",
+                           "Every user and every workload in the cluster inherits these permissions, including "
+                           "workloads that were compromised.",
+                           "Bind the role to the specific users, groups or service accounts that need it.", everyone))
+    if admins:
+        out.append(finding("RBAC-03", "high", "Accounts with full cluster administrator rights",
+                           "cluster-admin can read every secret and run anything on every node. Each extra holder is "
+                           "one more way to lose the cluster.",
+                           "Keep cluster-admin for a small break-glass group. Give people and automation a role that "
+                           "matches their task, limited to their namespaces.", admins))
+    if wildcard:
+        out.append(finding("RBAC-04", "high", "Roles that allow every action on every resource",
+                           "A role with * on * is administrator access under another name.",
+                           "List the verbs and resources the workload really uses.", wildcard))
+    if escalators:
+        out.append(finding("RBAC-05", "high", "Permissions that allow taking over other accounts",
+                           "escalate, bind, impersonate, token creation, exec into pods and node proxy access each let "
+                           "the holder act with someone else's permissions.",
+                           "Remove these verbs unless the component is an operator that needs them, and limit them "
+                           "to named resources.", escalators))
+    if secret_readers:
+        out.append(finding("RBAC-06", "medium", "Accounts that can read all secrets in their scope",
+                           "Reading secrets gives database passwords, API keys and other service accounts' tokens.",
+                           "Limit get on secrets to named secrets with resourceNames, and do not grant list or watch.",
+                           secret_readers))
+    if default_sa:
+        out.append(finding("RBAC-07", "medium", "Permissions given to the default service account",
+                           "Every pod that does not name a service account runs as 'default' and receives these "
+                           "permissions.",
+                           "Create a dedicated service account per workload and leave 'default' without bindings.",
+                           default_sa))
+    return out
+
+
+def _effective(container, pod, key):
+    value = container["securityContext"].get(key)
+    return pod["securityContext"].get(key) if value is None else value
+
+
+def check_pods(snap, include_system):
+    buckets = defaultdict(list)
+    for pod in snap["resources"].get("pods", []):
+        if pod["namespace"] in SYSTEM_NAMESPACES and not include_system:
+            continue
+        if pod.get("phase") in ("Succeeded", "Failed"):
+            continue
+        name = workload(pod)
+        if pod["hostNetwork"]:
+            buckets["host-ns"].append(f"{name}: hostNetwork")
+        if pod["hostPID"]:
+            buckets["host-ns"].append(f"{name}: hostPID")
+        if pod["hostIPC"]:
+            buckets["host-ns"].append(f"{name}: hostIPC")
+        for mount in pod["hostPaths"]:
+            key = "hostpath-sensitive" if SENSITIVE_HOST_PATHS.match(mount["path"].rstrip("/") or "/") else "hostpath"
+            buckets[key].append(f"{name}: {mount['path']}")
+        if pod["serviceAccount"] == "default" and pod["automount"] is not False:
+            buckets["default-token"].append(name)
+        for container in pod["containers"] + pod["initContainers"]:
+            label = f"{name} (container {container['name']})"
+            ctx = container["securityContext"]
+            if ctx.get("privileged"):
+                buckets["privileged"].append(label)
+            added = [c.upper().replace("CAP_", "") for c in (ctx.get("capabilities") or {}).get("add") or []]
+            risky = sorted(set(added) & DANGEROUS_CAPS)
+            if risky:
+                buckets["caps"].append(f"{label}: {', '.join(risky)}")
+            if ctx.get("allowPrivilegeEscalation") is not False and not ctx.get("privileged"):
+                buckets["escalation"].append(label)
+            run_as_user = _effective(container, pod, "runAsUser")
+            if run_as_user == 0 or (run_as_user is None and _effective(container, pod, "runAsNonRoot") is not True):
+                buckets["root"].append(label + (": runAsUser 0" if run_as_user == 0 else ""))
+            if not container["limits"]:
+                buckets["limits"].append(label)
+            image = container["image"]
+            tag = image.rsplit("/", 1)[-1]
+            if "@sha256:" not in image and (":" not in tag or tag.endswith(":latest")):
+                buckets["latest"].append(f"{label}: {image}")
+            for port in container["ports"]:
+                if port.get("hostPort"):
+                    buckets["hostport"].append(f"{label}: host port {port['hostPort']}")
+            for env in container["env"]:
+                if env.get("finding"):
+                    buckets["env"].append(f"{label}: {env['name']} = {env['finding']['masked']} ({env['finding']['reason']})")
+    spec = [
+        ("POD-01", "privileged", "critical", "Privileged containers",
+         "A privileged container has full access to the node: it can read every other pod's data and take over the host.",
+         "Remove privileged: true. Grant single capabilities where a real need exists."),
+        ("POD-02", "hostpath-sensitive", "critical", "Sensitive host folders mounted into pods",
+         "Mounts such as the container runtime socket, /etc or the kubelet folder let the pod control the node or read "
+         "other workloads' credentials.",
+         "Remove the hostPath volume. Use the Kubernetes API, a CSI driver or a projected volume for what the pod needs."),
+        ("POD-03", "host-ns", "high", "Pods sharing the node's network, process or IPC namespace",
+         "The pod can see or reach what the node sees: local-only services, other pods' processes, node traffic.",
+         "Remove hostNetwork, hostPID and hostIPC unless the workload is a node agent that cannot work without them."),
+        ("POD-04", "caps", "high", "Containers with powerful Linux capabilities added",
+         "Capabilities such as SYS_ADMIN, NET_ADMIN or SYS_PTRACE are common steps in container escapes.",
+         "Drop ALL capabilities and add back only the specific one the process needs."),
+        ("POD-05", "env", "high", "Credentials written directly into pod definitions",
+         "A literal value in env is readable by anyone who can view the pod or its deployment, and ends up in backups "
+         "and version control. Values are shown masked.",
+         "Move the value to a Secret (or an external secret store) and reference it with secretKeyRef. Rotate it."),
+        ("POD-06", "hostpath", "medium", "Other host folders mounted into pods",
+         "Any hostPath ties the pod to the node's file system and can expose node data.",
+         "Prefer persistent volumes. If the mount must stay, make it read-only and as narrow as possible."),
+        ("POD-07", "hostport", "medium", "Containers bound to a port on the node",
+         "A hostPort exposes the container on every node address, outside Service and NetworkPolicy control in many setups.",
+         "Expose the workload through a Service."),
+        ("POD-08", "root", "medium", "Containers that may run as root",
+         "A process running as root inside the container makes any escape or file system mistake far more serious.",
+         "Set runAsNonRoot: true and a numeric runAsUser in the pod security context."),
+        ("POD-09", "escalation", "medium", "Containers that may gain more privileges",
+         "Without allowPrivilegeEscalation: false, a process can gain privileges through setuid binaries.",
+         "Set allowPrivilegeEscalation: false on every container."),
+        ("POD-10", "default-token", "low", "Pods using the default service account with its token mounted",
+         "The token gives the pod an identity towards the API server that it usually does not need.",
+         "Set automountServiceAccountToken: false, or use a dedicated service account."),
+        ("POD-11", "limits", "low", "Containers without resource limits",
+         "One container can exhaust the node's memory or CPU and take neighbours down with it.",
+         "Set memory and CPU limits."),
+        ("POD-12", "latest", "low", "Images without a fixed version",
+         "With :latest or no tag, what runs can change without a deployment and cannot be traced to a build.",
+         "Pin images to a version tag, or better to a digest."),
+    ]
+    return [finding(cid, sev, title, why, fix, buckets[key]) for cid, key, sev, title, why, fix in spec if buckets[key]]
+
+
+def check_network(snap, include_system):
+    res, out = snap["resources"], []
+    policies = {p["namespace"] for p in res.get("networkpolicies", [])}
+    with_pods = {p["namespace"] for p in res.get("pods", []) if p.get("phase") not in ("Succeeded", "Failed")}
+    open_ns = sorted(ns for ns in with_pods - policies if include_system or ns not in SYSTEM_NAMESPACES)
+    if open_ns and "networkpolicies" not in snap["unreadable"]:
+        out.append(finding("NET-01", "medium", "Namespaces without any network policy",
+                           "Without a NetworkPolicy every pod in the cluster can connect to these pods, so one "
+                           "compromised workload can reach all of them.",
+                           "Add a default-deny policy per namespace and allow the connections that are needed.", open_ns))
+    exposed = []
+    for svc in res.get("services", []):
+        if svc["namespace"] in SYSTEM_NAMESPACES and not include_system:
+            continue
+        ports = ", ".join(str(p.get("nodePort") or p.get("port")) for p in svc["ports"])
+        if svc["type"] == "LoadBalancer":
+            exposed.append(f"{svc['namespace']}/{svc['name']}: LoadBalancer {', '.join(a for a in svc['loadBalancer'] if a) or '(no address yet)'} ports {ports}")
+        elif svc["type"] == "NodePort":
+            exposed.append(f"{svc['namespace']}/{svc['name']}: NodePort {ports} on every node")
+        elif svc["externalIPs"]:
+            exposed.append(f"{svc['namespace']}/{svc['name']}: external IP {', '.join(svc['externalIPs'])}")
+    if exposed:
+        out.append(finding("NET-02", "info", "Services reachable from outside the cluster",
+                           "Each of these is part of the attack surface. Confirm that every one is meant to be exposed "
+                           "and to whom.",
+                           "Remove what is not needed; put the rest behind an ingress with authentication, or restrict "
+                           "source addresses.", exposed))
+    plain = [f"{i['namespace']}/{i['name']}: {', '.join(h or '*' for h in i['hosts']) or '*'}"
+             for i in res.get("ingresses", []) if not i["tlsHosts"]]
+    if plain:
+        out.append(finding("NET-03", "low", "Ingresses without TLS",
+                           "Traffic to these hosts is not encrypted by the ingress (it may be encrypted by a load "
+                           "balancer in front: check).",
+                           "Add a tls section with a certificate for each host.", plain))
+    return out
+
+
+def check_namespaces(snap, include_system):
+    with_pods = {p["namespace"] for p in snap["resources"].get("pods", [])}
+    missing = sorted(ns["name"] for ns in snap["resources"].get("namespaces", [])
+                     if ns["name"] in with_pods and ns["name"] not in SYSTEM_NAMESPACES
+                     and ns["podSecurity"].get("enforce") not in ("baseline", "restricted"))
+    if not missing:
+        return []
+    return [finding("NS-01", "medium", "Namespaces where risky pod settings are not blocked",
+                    "These namespaces do not enforce the baseline or restricted Pod Security Standard, so anyone "
+                    "allowed to create pods there can create a privileged one. (If a policy engine such as Kyverno or "
+                    "Gatekeeper enforces this instead, this finding does not apply.)",
+                    "Label the namespace: pod-security.kubernetes.io/enforce=baseline (or restricted).", missing)]
+
+
+def check_data(snap, include_system):
+    out, in_configmaps = [], []
+    for cm in snap["resources"].get("configmaps", []):
+        if cm["namespace"] in SYSTEM_NAMESPACES and not include_system:
+            continue
+        for hit in cm["findings"]:
+            in_configmaps.append(f"{cm['namespace']}/{cm['name']} key {hit['key']}: {hit['masked']} ({hit['reason']})")
+    if in_configmaps:
+        out.append(finding("DATA-01", "high", "Credentials stored in ConfigMaps",
+                           "ConfigMaps are not meant for secrets: they are readable by far more accounts than Secrets "
+                           "and are not covered by secret encryption. Values are shown masked.",
+                           "Move each value to a Secret or an external secret store, then rotate it.", in_configmaps))
+    logs = snap.get("logs") or {}
+    in_logs = [f"{h['namespace']}/{h['pod']} (container {h['container']}), line {h['line']} of the sample: {h['masked']} ({h['reason']})"
+               for h in logs.get("findings", [])]
+    if in_logs:
+        out.append(finding("DATA-02", "high", "Credentials printed in container logs",
+                           "Logs are copied to log platforms and read by many people. A credential in a log line is "
+                           "exposed to all of them. Values are shown masked.",
+                           "Stop logging the value at its source, rotate it, and purge it from the log store.", in_logs))
+    return out
+
+
+def check_access(snap, include_system):
+    out = []
+    if snap.get("is_admin"):
+        out.append(finding("INFO-01", "info", "The review ran with full administrator rights",
+                           "The account used for this review can do anything in the cluster. The tool only reads, but "
+                           "a read-only account is the safer choice for reviews.",
+                           "Use the ClusterRole in rbac/readonly-auditor.yaml for future runs.",
+                           [f"context {snap['context']}"]))
+    nodes = [f"{n['name']}: kubelet {n['kubeletVersion']}, {n['osImage']}, kernel {n['kernelVersion']}, "
+             f"{n['containerRuntimeVersion']}" for n in snap["resources"].get("nodes", [])]
+    out.append(finding("INFO-02", "info", "Versions in use",
+                       "Compare with the versions your provider still supports; clusters on unsupported versions do "
+                       "not receive security fixes.",
+                       "Plan upgrades before a version leaves support.",
+                       [f"API server: {snap.get('server_version', 'unknown')}"] + nodes))
+    return out
+
+
+ALL_CHECKS = [check_rbac, check_pods, check_data, check_network, check_namespaces, check_access]
+
+
+def run_checks(snapshot, include_system=False):
+    findings = []
+    for check in ALL_CHECKS:
+        findings += check(snapshot, include_system)
+    findings.sort(key=lambda f: (SEVERITIES.index(f["severity"]), f["id"]))
+    return findings
