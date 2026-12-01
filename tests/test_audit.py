@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -150,6 +151,16 @@ class EndToEnd(unittest.TestCase):
             text = open(os.path.join(self.out, name)).read()
             for value in SECRET_VALUES:
                 self.assertNotIn(value, text, name)
+
+    def test_cis_references(self):
+        self.assertEqual(self.by_id["POD-01"]["cis"], ["5.2.2"])
+        self.assertEqual(self.by_id["RBAC-03"]["cis"], ["5.1.1"])
+        self.assertEqual(self.by_id["NET-01"]["cis"], ["5.3.2"])
+        self.assertEqual(self.by_id["DATA-01"]["cis"], [])
+        self.assertEqual(self.report["cis_benchmark"], "CIS Kubernetes Benchmark v1.10")
+        self.assertIn("| POD-01 | Critical | Privileged containers | 1 | 5.2.2 |", open(os.path.join(self.out, "report.md")).read())
+        from k8s_readonly_audit import checks
+        self.assertTrue(all(re.match(r"^5\.\d\.\d{1,2}$", n) for refs in checks.CIS.values() for n in refs))
 
     def test_html_report(self):
         page = open(os.path.join(self.out, "report.html")).read()

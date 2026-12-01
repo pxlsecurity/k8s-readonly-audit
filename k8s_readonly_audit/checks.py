@@ -15,8 +15,22 @@ SENSITIVE_HOST_PATHS = re.compile(r"^(/|/etc(/.*)?|/root(/.*)?|/proc(/.*)?|/sys(
                                   r"/var/run/crio(/.*)?|/etc/kubernetes(/.*)?|/var/lib/etcd(/.*)?|/home(/.*)?)$")
 
 
+# The matching recommendations of the CIS Kubernetes Benchmark (section 5, Policies; numbering of v1.9 and v1.10).
+# A finding without an entry has no direct counterpart in the benchmark.
+CIS_BENCHMARK = "CIS Kubernetes Benchmark v1.10"
+CIS = {
+    "RBAC-03": ["5.1.1"], "RBAC-04": ["5.1.3"], "RBAC-05": ["5.1.8", "5.1.10", "5.1.13"], "RBAC-06": ["5.1.2"],
+    "RBAC-07": ["5.1.5"],
+    "POD-01": ["5.2.2"], "POD-02": ["5.2.12"], "POD-03": ["5.2.3", "5.2.4", "5.2.5"], "POD-04": ["5.2.9"],
+    "POD-06": ["5.2.12"], "POD-07": ["5.2.13"], "POD-08": ["5.2.7"], "POD-09": ["5.2.6"],
+    "POD-10": ["5.1.5", "5.1.6"],
+    "NET-01": ["5.3.2"], "NS-01": ["5.2.1"],
+}
+
+
 def finding(check, severity, title, why, fix, items):
-    return {"id": check, "severity": severity, "title": title, "why": why, "fix": fix, "items": sorted(set(items))}
+    return {"id": check, "severity": severity, "title": title, "why": why, "fix": fix, "cis": CIS.get(check, []),
+            "items": sorted(set(items))}
 
 
 def workload(pod):

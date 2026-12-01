@@ -3,7 +3,7 @@
 import html
 import json
 
-from .checks import SEVERITIES
+from .checks import CIS_BENCHMARK, SEVERITIES
 
 MAX_ITEMS = 40
 
@@ -15,6 +15,7 @@ def summary_counts(findings):
 def to_json(snapshot, findings):
     return json.dumps({"tool": "k8s-readonly-audit", "version": snapshot.get("version"), "context": snapshot["context"],
                        "collected": snapshot["collected"], "server_version": snapshot.get("server_version"),
+                       "cis_benchmark": CIS_BENCHMARK,
                        "summary": summary_counts(findings), "unreadable": snapshot.get("unreadable", {}),
                        "findings": findings}, indent=2)
 
@@ -34,8 +35,10 @@ def to_markdown(snapshot, findings):
            "or deleted. Secret values were never requested.", "",
            "## Summary", "", "| Severity | Findings |", "|---|---|"]
     out += [f"| {sev.capitalize()} | {counts[sev]} |" for sev in SEVERITIES] + [""]
-    out += ["| ID | Severity | Finding | Affected |", "|---|---|---|---|"]
-    out += [f"| {f['id']} | {f['severity'].capitalize()} | {f['title']} | {len(f['items'])} |" for f in findings] + [""]
+    out += ["| ID | Severity | Finding | Affected | CIS |", "|---|---|---|---|---|"]
+    out += [f"| {f['id']} | {f['severity'].capitalize()} | {f['title']} | {len(f['items'])} | "
+            f"{', '.join(f.get('cis') or []) or '-'} |" for f in findings]
+    out += ["", f"The CIS column gives the matching recommendations of the {CIS_BENCHMARK}, where one exists.", ""]
     if snapshot.get("unreadable"):
         out += ["## Not reviewed", "", "The account used could not read these, so the related checks are incomplete:", ""]
         out += [f"- {name}: {reason}" for name, reason in sorted(snapshot["unreadable"].items())] + [""]
@@ -47,7 +50,8 @@ def to_markdown(snapshot, findings):
         out += ["Container logs were not checked (run with `--logs` to include them).", ""]
     out += ["## Findings", ""]
     for f in findings:
-        out += [f"### {f['id']} {f['title']}", "", f"**Severity:** {f['severity'].capitalize()}", "",
+        out += [f"### {f['id']} {f['title']}", "", f"**Severity:** {f['severity'].capitalize()}"
+                + (f" &nbsp; **CIS:** {', '.join(f['cis'])}" if f.get("cis") else ""), "",
                 f"**Why it matters:** {f['why']}", "", f"**What to do:** {f['fix']}", "",
                 f"**Affected ({len(f['items'])}):**", ""]
         out += [f"- `{item}`" for item in f["items"][:MAX_ITEMS]]
@@ -109,11 +113,13 @@ def to_html(snapshot, findings):
                "were checked for credentials." if logs.get("swept") else "Container logs were not checked "
                "(run with <code>--logs</code> to include them).") + "</p>")
     out.append("<h2>Summary</h2><div class='wrap'><table><thead><tr><th>ID</th><th>Severity</th><th>Finding</th>"
-               "<th>Affected</th></tr></thead><tbody>")
+               "<th>Affected</th><th>CIS</th></tr></thead><tbody>")
     for f in findings:
         out.append(f"<tr><td><a href='#{f['id']}'>{f['id']}</a></td><td class='sev {f['severity']}'>"
-                   f"{f['severity'].capitalize()}</td><td>{esc(f['title'])}</td><td>{len(f['items'])}</td></tr>")
-    out.append("</tbody></table></div><h2>Findings</h2>")
+                   f"{f['severity'].capitalize()}</td><td>{esc(f['title'])}</td><td>{len(f['items'])}</td>"
+                   f"<td class='note'>{esc(', '.join(f.get('cis') or [])) or '-'}</td></tr>")
+    out.append(f"</tbody></table></div><p class='note'>The CIS column gives the matching recommendations of the "
+               f"{esc(CIS_BENCHMARK)}, where one exists.</p><h2>Findings</h2>")
     for f in findings:
         opened = " open" if f["severity"] in ("critical", "high") else ""
         items = "".join(f"<li><code>{esc(i)}</code></li>" for i in f["items"][:MAX_ITEMS])
@@ -121,7 +127,9 @@ def to_html(snapshot, findings):
             items += f"<li>and {len(f['items']) - MAX_ITEMS} more (see report.json)</li>"
         out.append(f"<details id='{f['id']}' class='{f['severity']}'{opened}><summary><span class='sev {f['severity']}'>"
                    f"{f['severity'].capitalize()}</span> &middot; {f['id']} {esc(f['title'])} <small>({len(f['items'])} "
-                   f"affected)</small></summary><div class='body'><p><b>Why it matters:</b> {esc(f['why'])}</p>"
+                   f"affected)</small></summary><div class='body'>"
+                   + (f"<p class='note'>{esc(CIS_BENCHMARK)}: {esc(', '.join(f['cis']))}</p>" if f.get("cis") else "")
+                   + f"<p><b>Why it matters:</b> {esc(f['why'])}</p>"
                    f"<p><b>What to do:</b> {esc(f['fix'])}</p><ul>{items}</ul></div></details>")
     out.append("</main></body></html>")
     return "".join(out)

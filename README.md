@@ -20,6 +20,8 @@ built to be safe to run on production:
 
 No dependencies beyond `kubectl`: Python 3.8 or newer, standard library only.
 
+![The report: severity counts and a summary table with a CIS Kubernetes Benchmark reference for each finding](docs/report.png)
+
 > Use it only on clusters you own or are authorised in writing to review.
 
 ## Quick start
@@ -55,35 +57,39 @@ reports: k8s-audit-out/report.html (open in a browser), report.md and report.jso
 
 ## What it checks
 
-| ID | Severity | Finding |
-|---|---|---|
-| RBAC-01 | Critical | Permissions granted to callers who have not signed in |
-| RBAC-02 | High | Permissions granted to every signed-in account or every service account |
-| RBAC-03 | High | Accounts with full cluster administrator rights |
-| RBAC-04 | High | Roles that allow every action on every resource |
-| RBAC-05 | High | Permissions that allow taking over other accounts (escalate, bind, impersonate, token creation, exec, node proxy) |
-| RBAC-06 | Medium | Accounts that can read all secrets in their scope |
-| RBAC-07 | Medium | Permissions given to the default service account |
-| POD-01 | Critical | Privileged containers |
-| POD-02 | Critical | Sensitive host folders mounted into pods (runtime socket, `/`, `/etc`, kubelet folder and similar) |
-| POD-03 | High | Pods sharing the node's network, process or IPC namespace |
-| POD-04 | High | Containers with powerful Linux capabilities added |
-| POD-05 | High | Credentials written directly into pod definitions |
-| POD-06 | Medium | Other host folders mounted into pods |
-| POD-07 | Medium | Containers bound to a port on the node |
-| POD-08 | Medium | Containers that may run as root |
-| POD-09 | Medium | Containers that may gain more privileges |
-| POD-10 | Low | Pods using the default service account with its token mounted |
-| POD-11 | Low | Containers without resource limits |
-| POD-12 | Low | Images without a fixed version |
-| DATA-01 | High | Credentials stored in ConfigMaps |
-| DATA-02 | High | Credentials printed in container logs (with `--logs`) |
-| NET-01 | Medium | Namespaces without any network policy |
-| NET-02 | Info | Services reachable from outside the cluster |
-| NET-03 | Low | Ingresses without TLS |
-| NS-01 | Medium | Namespaces where risky pod settings are not blocked (Pod Security Standards) |
-| INFO-01 | Info | The review ran with full administrator rights |
-| INFO-02 | Info | Versions in use (API server, kubelet, operating system, kernel, container runtime) |
+| ID | Severity | Finding | CIS |
+|---|---|---|---|
+| RBAC-01 | Critical | Permissions granted to callers who have not signed in | - |
+| RBAC-02 | High | Permissions granted to every signed-in account or every service account | - |
+| RBAC-03 | High | Accounts with full cluster administrator rights | 5.1.1 |
+| RBAC-04 | High | Roles that allow every action on every resource | 5.1.3 |
+| RBAC-05 | High | Permissions that allow taking over other accounts (escalate, bind, impersonate, token creation, exec, node proxy) | 5.1.8, 5.1.10, 5.1.13 |
+| RBAC-06 | Medium | Accounts that can read all secrets in their scope | 5.1.2 |
+| RBAC-07 | Medium | Permissions given to the default service account | 5.1.5 |
+| POD-01 | Critical | Privileged containers | 5.2.2 |
+| POD-02 | Critical | Sensitive host folders mounted into pods (runtime socket, `/`, `/etc`, kubelet folder and similar) | 5.2.12 |
+| POD-03 | High | Pods sharing the node's network, process or IPC namespace | 5.2.3, 5.2.4, 5.2.5 |
+| POD-04 | High | Containers with powerful Linux capabilities added | 5.2.9 |
+| POD-05 | High | Credentials written directly into pod definitions | - |
+| POD-06 | Medium | Other host folders mounted into pods | 5.2.12 |
+| POD-07 | Medium | Containers bound to a port on the node | 5.2.13 |
+| POD-08 | Medium | Containers that may run as root | 5.2.7 |
+| POD-09 | Medium | Containers that may gain more privileges | 5.2.6 |
+| POD-10 | Low | Pods using the default service account with its token mounted | 5.1.5, 5.1.6 |
+| POD-11 | Low | Containers without resource limits | - |
+| POD-12 | Low | Images without a fixed version | - |
+| DATA-01 | High | Credentials stored in ConfigMaps | - |
+| DATA-02 | High | Credentials printed in container logs (with `--logs`) | - |
+| NET-01 | Medium | Namespaces without any network policy | 5.3.2 |
+| NET-02 | Info | Services reachable from outside the cluster | - |
+| NET-03 | Low | Ingresses without TLS | - |
+| NS-01 | Medium | Namespaces where risky pod settings are not blocked (Pod Security Standards) | 5.2.1 |
+| INFO-01 | Info | The review ran with full administrator rights | - |
+| INFO-02 | Info | Versions in use (API server, kubelet, operating system, kernel, container runtime) | - |
+
+The CIS column gives the matching recommendations of the CIS Kubernetes Benchmark v1.10 (section 5, Policies; the
+numbers are the same in v1.9). The tool covers the part of the benchmark that can be read through the API. It does
+not check the node and control-plane settings of sections 1 to 4, which need access to the machines.
 
 `kube-system` and built-in system accounts are left out unless you pass `--include-system`: system components
 legitimately run privileged, and listing them hides the findings you can act on.
