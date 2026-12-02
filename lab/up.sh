@@ -4,7 +4,7 @@
 set -eu
 cd "$(dirname "$0")"
 docker rm -f k8s-audit-lab >/dev/null 2>&1 || true
-docker run -d --name k8s-audit-lab --privileged -p 127.0.0.1:16443:6443 rancher/k3s:v1.30.4-k3s1 \
+docker run -d --name k8s-audit-lab --privileged -p 127.0.0.1:16443:6443 ${K3S_IMAGE:-rancher/k3s:v1.30.4-k3s1} \
   server --disable traefik --disable metrics-server --tls-san 127.0.0.1 >/dev/null
 echo "waiting for the cluster..."
 until docker exec k8s-audit-lab kubectl get nodes 2>/dev/null | grep -q ' Ready'; do sleep 3; done

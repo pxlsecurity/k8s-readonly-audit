@@ -148,7 +148,7 @@ lab/down.sh
 
 ## Limits
 
-- It has been run on small test clusters and, with generated data, at the size of a 4,000-pod cluster. It has not
+- It has been run on small test clusters (Kubernetes 1.26, 1.30 and 1.34, with the same result on each) and, with generated data, at the size of a 4,000-pod cluster. It has not
   yet been run on every managed platform; a resource that a platform does not offer is reported as not reviewed.
 - It reviews configuration through the API. It does not test the nodes, the cloud account, the container images or
   the network from inside a pod.
