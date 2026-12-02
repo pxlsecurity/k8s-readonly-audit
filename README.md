@@ -1,5 +1,7 @@
 # k8s-readonly-audit
 
+[![tests](https://github.com/pxlsecurity/k8s-readonly-audit/actions/workflows/tests.yml/badge.svg)](https://github.com/pxlsecurity/k8s-readonly-audit/actions/workflows/tests.yml)
+
 A Kubernetes security review that only reads, and never stores secret values.
 
 It answers the questions a penetration tester or a platform owner asks first: who is administrator, what can an
@@ -87,8 +89,7 @@ reports: k8s-audit-out/report.html (open in a browser), report.md and report.jso
 | INFO-01 | Info | The review ran with full administrator rights | - |
 | INFO-02 | Info | Versions in use (API server, kubelet, operating system, kernel, container runtime) | - |
 
-The CIS column gives the matching recommendations of the CIS Kubernetes Benchmark v1.10 (section 5, Policies; the
-numbers are the same in v1.9). The tool covers the part of the benchmark that can be read through the API. It does
+The CIS column gives the matching recommendations of the CIS Kubernetes Benchmark v1.10 (section 5, Policies). The tool covers the part of the benchmark that can be read through the API. It does
 not check the node and control-plane settings of sections 1 to 4, which need access to the machines.
 
 `kube-system` and built-in system accounts are left out unless you pass `--include-system`: system components
@@ -103,7 +104,7 @@ legitimately run privileged, and listing them hides the findings you can act on.
 | `--logs` | Also check the latest lines of container logs for credentials. Reads 200 lines (at most 256 KB) per container, from at most 200 containers; change with `--log-tail`, `--log-bytes`, `--log-max`. Log text is never stored, only masked hits. |
 | `--include-system` | Also report on `kube-system` and system accounts. |
 | `--pause SECONDS` | Wait between commands. Default 0.3. |
-| `--kubeconfig FILE`, `--kubectl CMD` | Another kubeconfig file; another kubectl command (for example `oc`). |
+| `--kubeconfig FILE`, `--kubectl CMD` | Another kubeconfig file; another kubectl-compatible command. |
 | `--fail-on SEVERITY` | Exit with 1 when a finding of this severity or higher exists. For pipelines. |
 | `-o FOLDER` | Output folder. Default `k8s-audit-out`. |
 
