@@ -1,7 +1,5 @@
 # k8s-readonly-audit
 
-[![tests](https://github.com/pxlsecurity/k8s-readonly-audit/actions/workflows/tests.yml/badge.svg)](https://github.com/pxlsecurity/k8s-readonly-audit/actions/workflows/tests.yml)
-
 A Kubernetes security review that only reads, and never stores secret values.
 
 It answers the questions a penetration tester or a platform owner asks first: who is administrator, what can an
