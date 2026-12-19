@@ -5,11 +5,14 @@ import re
 import time
 
 from . import __version__
+from .checks import service_backed_sensitive_webhooks
 from .masking import classify_named_value, mask, scan_text
 
 RESOURCES = ["namespaces", "nodes", "pods", "services", "ingresses.networking.k8s.io",
              "networkpolicies.networking.k8s.io", "serviceaccounts", "roles.rbac.authorization.k8s.io",
-             "rolebindings.rbac.authorization.k8s.io", "configmaps", "persistentvolumeclaims"]
+             "rolebindings.rbac.authorization.k8s.io", "configmaps", "persistentvolumeclaims",
+             "deployments.apps", "daemonsets.apps", "statefulsets.apps", "replicasets.apps", "jobs.batch",
+             "cronjobs.batch", "endpointslices.discovery.k8s.io"]
 CLUSTER_RESOURCES = ["clusterroles.rbac.authorization.k8s.io", "clusterrolebindings.rbac.authorization.k8s.io",
                      "persistentvolumes",
                      "mutatingwebhookconfigurations.admissionregistration.k8s.io",
@@ -25,7 +28,10 @@ SHORT = {"ingresses.networking.k8s.io": "ingresses", "networkpolicies.networking
          "validatingwebhookconfigurations.admissionregistration.k8s.io": "validatingwebhookconfigurations",
          "validatingadmissionpolicies.admissionregistration.k8s.io": "validatingadmissionpolicies",
          "validatingadmissionpolicybindings.admissionregistration.k8s.io": "validatingadmissionpolicybindings",
-         "apiservices.apiregistration.k8s.io": "apiservices"}
+         "apiservices.apiregistration.k8s.io": "apiservices",
+         "deployments.apps": "deployments", "daemonsets.apps": "daemonsets", "statefulsets.apps": "statefulsets",
+         "replicasets.apps": "replicasets", "jobs.batch": "jobs", "cronjobs.batch": "cronjobs",
+         "endpointslices.discovery.k8s.io": "endpointslices"}
 NOISY_CONFIGMAPS = re.compile(r"^(kube-root-ca\.crt|extension-apiserver-authentication|istio-ca-root-cert|"
                               r"openshift-service-ca\.crt)$")
 
@@ -75,7 +81,41 @@ def clean_pod(item):
         "containers": [_container(c) for c in spec.get("containers") or []],
         "initContainers": [_container(c) for c in spec.get("initContainers") or []],
     })
+    status = item.get("status") or {}
+    ips = {status.get("podIP")} | {i.get("ip") for i in status.get("podIPs") or []}
+    out["podIPs"] = sorted(ip for ip in ips if ip)
     return out
+
+
+def _workload_cleaner(kind):
+    """A workload object and its pod template, cleaned like a pod, so templates are checked between runs."""
+    def clean(item):
+        spec, status = item.get("spec") or {}, item.get("status") or {}
+        out = _meta(item)
+        out["kind"] = kind
+        if kind == "CronJob":
+            out.update({"schedule": spec.get("schedule", ""), "suspend": bool(spec.get("suspend"))})
+            template = ((spec.get("jobTemplate") or {}).get("spec") or {}).get("template") or {}
+        else:
+            template = spec.get("template") or {}
+        if kind in ("Deployment", "StatefulSet", "ReplicaSet"):
+            out["replicas"] = spec.get("replicas", 1)
+        if kind == "Job":
+            out["finished"] = bool(status.get("completionTime")) or any(
+                c.get("type") in ("Complete", "Failed") and c.get("status") == "True"
+                for c in status.get("conditions") or [])
+        out["template"] = clean_pod({"metadata": {"name": out["name"], "namespace": out["namespace"]},
+                                     "spec": template.get("spec") or {}})
+        return out
+    return clean
+
+
+def clean_endpointslice(item):
+    """The Service it belongs to and its addresses: enough to tell in-cluster from outside endpoints."""
+    meta = item.get("metadata") or {}
+    return {"name": meta.get("name", ""), "namespace": meta.get("namespace", ""),
+            "service": (meta.get("labels") or {}).get("kubernetes.io/service-name", ""),
+            "addresses": sorted({a for e in item.get("endpoints") or [] for a in e.get("addresses") or []})}
 
 
 def clean_configmap(item):
@@ -116,6 +156,7 @@ def clean_service(item):
     spec = item.get("spec", {})
     out = _meta(item)
     out.update({"type": spec.get("type", "ClusterIP"), "externalIPs": spec.get("externalIPs") or [],
+                "selector": bool(spec.get("selector")), "externalName": spec.get("externalName", ""),
                 "ports": [{"port": p.get("port"), "nodePort": p.get("nodePort"), "protocol": p.get("protocol", "TCP")}
                           for p in spec.get("ports") or []],
                 "loadBalancer": [i.get("ip") or i.get("hostname") for i in
@@ -218,7 +259,10 @@ CLEANERS = {"pods": clean_pod, "configmaps": clean_configmap, "roles": clean_rol
             "persistentvolumes": clean_pv, "mutatingwebhookconfigurations": clean_webhook_configuration,
             "validatingwebhookconfigurations": clean_webhook_configuration,
             "validatingadmissionpolicies": _meta, "validatingadmissionpolicybindings": clean_policy_binding,
-            "apiservices": clean_apiservice}
+            "apiservices": clean_apiservice, "deployments": _workload_cleaner("Deployment"),
+            "daemonsets": _workload_cleaner("DaemonSet"), "statefulsets": _workload_cleaner("StatefulSet"),
+            "replicasets": _workload_cleaner("ReplicaSet"), "jobs": _workload_cleaner("Job"),
+            "cronjobs": _workload_cleaner("CronJob"), "endpointslices": clean_endpointslice}
 
 
 def parse_secret_table(text, namespace=None):
@@ -289,6 +333,13 @@ def collect(kube, namespaces=None, logs=False, log_tail=200, log_bytes=262144, l
         shown = ", ".join(claimed[:20]) + (f" and {len(claimed) - 20} more" if len(claimed) > 20 else "")
         snapshot["unreadable"]["volumes claimed by pods"] = \
             f"not checked for host folders because {' and '.join(unread_storage)} could not be read: {shown}"
+
+    if "endpointslices" in snapshot["unreadable"]:
+        hooks = service_backed_sensitive_webhooks(snapshot["resources"])
+        if hooks:
+            shown = ", ".join(hooks[:20]) + (f" and {len(hooks) - 20} more" if len(hooks) > 20 else "")
+            snapshot["unreadable"]["webhook endpoints"] = \
+                f"not checked for addresses outside the cluster because endpointslices could not be read: {shown}"
 
     secrets = []
     for scope in ([["-A"]] if not namespaces else [["-n", ns] for ns in namespaces]):

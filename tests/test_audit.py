@@ -100,6 +100,14 @@ FIXTURE = {
     "validatingadmissionpolicybindings.admissionregistration.k8s.io": [],
     "apiservices.apiregistration.k8s.io": [{"metadata": meta("v1.apps"), "spec": {}}],
 }
+# The web pod's Deployment and ReplicaSet: a running workload must be reported once, not once per object.
+FIXTURE["deployments.apps"] = [{"metadata": meta("web", "shop"),
+                                "spec": {"replicas": 1, "template": {"spec": FIXTURE["pods"][0]["spec"]}}}]
+FIXTURE["replicasets.apps"] = [{"metadata": meta("web-7d9f8c6b5", "shop",
+                                                 ownerReferences=[{"kind": "Deployment", "name": "web"}]),
+                                "spec": {"replicas": 1, "template": {"spec": FIXTURE["pods"][0]["spec"]}}}]
+for _key in ("daemonsets.apps", "statefulsets.apps", "jobs.batch", "cronjobs.batch", "endpointslices.discovery.k8s.io"):
+    FIXTURE[_key] = []
 LOG = f"starting\nlogin ok password={SECRET_VALUES[0]} user=shop\nGET /health 200\n"
 
 FAKE = r'''#!/usr/bin/env python3
@@ -683,3 +691,236 @@ class WildcardSubresources(unittest.TestCase):
         for name, rules in builtins.items():
             for group in ("system:unauthenticated", "system:authenticated"):
                 self.assertEqual(self.run_rbac(name, rules, group), {}, (name, group))
+
+
+
+def _pod_spec(**extra):
+    return dict({"containers": [{"name": "c", "image": "x@sha256:1", "resources": {"limits": {"memory": "64Mi"}},
+                                 "securityContext": {"allowPrivilegeEscalation": False}}],
+                 "securityContext": {"runAsNonRoot": True}, "automountServiceAccountToken": False,
+                 "serviceAccountName": "app"}, **extra)
+
+
+def _snapshot(items, namespaces_filter=()):
+    """Clean raw API objects as collect does and return a snapshot for the checks."""
+    from k8s_readonly_audit import collect
+    res = {}
+    for key, objects in items.items():
+        res[collect.SHORT.get(key, key)] = [collect.CLEANERS[collect.SHORT.get(key, key)](o) for o in objects]
+    return {"resources": res, "unreadable": {}, "namespaces_filter": list(namespaces_filter)}
+
+
+def _run(snap, include_system=False):
+    from k8s_readonly_audit import checks
+    return {f["id"]: f for f in checks.run_checks(snap, include_system)}
+
+
+class WorkloadTemplates(unittest.TestCase):
+    """Workload templates without a running pod were not checked (reported by musehunt15, 19 Dec 2026)."""
+
+    def test_privileged_cronjob_between_runs(self):
+        spec = _pod_spec()
+        spec["containers"][0]["securityContext"]["privileged"] = True
+        cron = {"metadata": meta("backup", "shop"), "spec": {"schedule": "0 3 * * *", "suspend": True,
+                                                              "jobTemplate": {"spec": {"template": {"spec": spec}}}}}
+        out = _run(_snapshot({"cronjobs.batch": [cron]}))
+        self.assertEqual(out["POD-01"]["items"],
+                         ["shop/CronJob/backup (schedule 0 3 * * *, suspended) (container c)"])
+
+    def test_deployment_scaled_to_zero(self):
+        spec = _pod_spec(volumes=[{"name": "etc", "hostPath": {"path": "/etc"}}])
+        deployment = {"metadata": meta("agent", "shop"), "spec": {"replicas": 0, "template": {"spec": spec}}}
+        out = _run(_snapshot({"deployments.apps": [deployment]}))
+        self.assertEqual(out["POD-02"]["items"], ["shop/Deployment/agent (no running pod): /etc"])
+
+    def test_running_deployment_reported_once(self):
+        spec = _pod_spec(volumes=[{"name": "etc", "hostPath": {"path": "/etc"}}])
+        items = {
+            "deployments.apps": [{"metadata": meta("agent", "shop"), "spec": {"replicas": 1,
+                                                                               "template": {"spec": spec}}}],
+            "replicasets.apps": [{"metadata": meta("agent-5f7c9", "shop", ownerReferences=[
+                {"kind": "Deployment", "name": "agent"}]), "spec": {"template": {"spec": spec}}}],
+            "pods": [pod("agent-5f7c9-abcde", "shop", spec["containers"], owner={"kind": "ReplicaSet",
+                                                                                  "name": "agent-5f7c9"},
+                         **{k: v for k, v in spec.items() if k != "containers"})]}
+        out = _run(_snapshot(items))
+        self.assertEqual(out["POD-02"]["items"], ["shop/Deployment/agent: /etc"])
+
+    def test_cronjob_with_running_job_reported_once(self):
+        spec = _pod_spec(hostPID=True)
+        items = {
+            "cronjobs.batch": [{"metadata": meta("backup", "shop"), "spec": {
+                "schedule": "*/5 * * * *", "jobTemplate": {"spec": {"template": {"spec": spec}}}}}],
+            "jobs.batch": [{"metadata": meta("backup-29012345", "shop", ownerReferences=[
+                {"kind": "CronJob", "name": "backup"}]), "spec": {"template": {"spec": spec}}}],
+            "pods": [pod("backup-29012345-x1", "shop", spec["containers"], owner={"kind": "Job",
+                                                                                  "name": "backup-29012345"},
+                         **{k: v for k, v in spec.items() if k != "containers"})]}
+        self.assertEqual(_run(_snapshot(items))["POD-03"]["items"], ["shop/CronJob/backup: hostPID"])
+
+    def test_finished_job_is_not_reported(self):
+        spec = _pod_spec(hostPID=True)
+        job = {"metadata": meta("migrate", "shop"), "spec": {"template": {"spec": spec}},
+               "status": {"completionTime": "2026-12-01T00:00:00Z"}}
+        self.assertNotIn("POD-03", _run(_snapshot({"jobs.batch": [job]})))
+
+
+class SystemNamespaces(unittest.TestCase):
+    """Only kube-system is left out by default (reported by musehunt15, 19 Dec 2026)."""
+
+    def privileged_pods(self, namespace):
+        spec = _pod_spec(volumes=[{"name": "etc", "hostPath": {"path": "/etc"}}])
+        spec["containers"][0]["securityContext"]["privileged"] = True
+        return {"pods": [pod("agent-1", namespace, spec["containers"],
+                             **{k: v for k, v in spec.items() if k != "containers"})]}
+
+    def test_kube_public_and_node_lease_are_reviewed(self):
+        for namespace in ("kube-public", "kube-node-lease"):
+            out = _run(_snapshot(self.privileged_pods(namespace)))
+            self.assertIn("POD-01", out, namespace)
+            self.assertIn("POD-02", out, namespace)
+
+    def test_kube_system_left_out_unless_asked(self):
+        self.assertNotIn("POD-01", _run(_snapshot(self.privileged_pods("kube-system"))))
+        self.assertIn("POD-01", _run(_snapshot(self.privileged_pods("kube-system")), include_system=True))
+        self.assertIn("POD-01", _run(_snapshot(self.privileged_pods("kube-system"), ["kube-system"])))
+
+    def test_service_account_in_kube_public_with_cluster_admin(self):
+        items = {"clusterroles.rbac.authorization.k8s.io": [{"metadata": meta("cluster-admin"), "rules": [
+                     {"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}]}],
+                 "clusterrolebindings.rbac.authorization.k8s.io": [{"metadata": meta("ci"), "roleRef": {
+                     "kind": "ClusterRole", "name": "cluster-admin"},
+                     "subjects": [{"kind": "ServiceAccount", "name": "ci", "namespace": "kube-public"}]}]}
+        self.assertIn("ServiceAccount kube-public/ci", _run(_snapshot(items))["RBAC-03"]["items"][0])
+
+
+def _webhook_config(kind, rules, url="", service=None, name="hook"):
+    client = {"url": url} if url else {"service": service}
+    client["caBundle"] = "Q0E="
+    return {f"{kind}webhookconfigurations.admissionregistration.k8s.io": [
+        {"metadata": meta(name), "webhooks": [{"name": f"{name}.example", "clientConfig": client, "rules": rules}]}]}
+
+
+SECRETS_AND_PODS = [{"apiGroups": [""], "resources": ["secrets", "pods"], "operations": ["CREATE", "UPDATE"]}]
+
+
+class ReviewResources(unittest.TestCase):
+    """Token and access reviews were not counted as sensitive (reported by musehunt15, 19 Dec 2026)."""
+
+    def test_token_reviews(self):
+        rules = [{"apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"], "operations": ["CREATE"]}]
+        out = _run(_snapshot(_webhook_config("mutating", rules, url="https://h.example/m")))
+        self.assertIn("ADM-01", out)
+        self.assertIn("tokenreviews", out["ADM-01"]["items"][0])
+        self.assertIn("1.37", out["ADM-01"]["items"][0])
+        rules = [{"apiGroups": ["*"], "resources": ["tokenreviews"], "operations": ["CREATE"]}]
+        self.assertIn("ADM-01", _run(_snapshot(_webhook_config("mutating", rules, url="https://h.example/m"))))
+        rules = [{"apiGroups": ["authorization.k8s.io"], "resources": ["subjectaccessreviews"], "operations": ["*"]}]
+        self.assertIn("ADM-02", _run(_snapshot(_webhook_config("validating", rules, url="https://h.example/v"))))
+        rules = [{"apiGroups": ["certificates.k8s.io"], "resources": ["certificatesigningrequests"],
+                  "operations": ["CREATE"]}]
+        out = _run(_snapshot(_webhook_config("validating", rules, url="https://h.example/v")))
+        self.assertIn("ADM-02", out)
+        self.assertNotIn("1.37", out["ADM-02"]["items"][0])
+
+    def test_events_are_quiet(self):
+        rules = [{"apiGroups": ["", "events.k8s.io"], "resources": ["events"], "operations": ["CREATE"]}]
+        out = _run(_snapshot(_webhook_config("mutating", rules, url="https://h.example/m")))
+        self.assertFalse([i for i in out if i.startswith("ADM-")])
+
+
+class WebhookServiceDestinations(unittest.TestCase):
+    """A Service reference can still lead outside the cluster (reported by musehunt15, 19 Dec 2026)."""
+
+    SERVICE = {"namespace": "policy", "name": "gate"}
+
+    def items(self, kind, service_spec, slices=(), pods=()):
+        items = _webhook_config(kind, SECRETS_AND_PODS, service=self.SERVICE)
+        items["services"] = [{"metadata": meta("gate", "policy"), "spec": service_spec}]
+        items["endpointslices.discovery.k8s.io"] = list(slices)
+        items["pods"] = list(pods)
+        return _snapshot(items)
+
+    def slice_to(self, *addresses):
+        return {"metadata": meta("gate-1", "policy", labels={"kubernetes.io/service-name": "gate"}),
+                "endpoints": [{"addresses": list(addresses)}]}
+
+    def test_selectorless_service_to_outside_address(self):
+        for kind, check in (("mutating", "ADM-01"), ("validating", "ADM-02")):
+            out = _run(self.items(kind, {"type": "ClusterIP", "ports": [{"port": 443}]},
+                                  [self.slice_to("203.0.113.10")]))
+            self.assertIn(check, out, kind)
+            self.assertIn("203.0.113.10", out[check]["items"][0])
+
+    def test_external_name_service(self):
+        out = _run(self.items("mutating", {"type": "ExternalName", "externalName": "hooks.example.net"}))
+        self.assertIn("ADM-01", out)
+        self.assertIn("hooks.example.net", out["ADM-01"]["items"][0])
+
+    def test_selector_service_is_quiet(self):
+        running = pod("gate-1", "policy", [{"name": "c", "image": "x@sha256:1"}])
+        running["status"]["podIP"] = "10.42.0.7"
+        out = _run(self.items("mutating", {"type": "ClusterIP", "selector": {"app": "gate"}, "ports": [{"port": 443}]},
+                              [self.slice_to("10.42.0.7")], [running]))
+        self.assertFalse([i for i in out if i.startswith("ADM-")])
+
+    def test_selectorless_service_to_pod_ips_is_quiet(self):
+        running = pod("gate-1", "policy", [{"name": "c", "image": "x@sha256:1"}])
+        running["status"]["podIP"] = "10.42.0.7"
+        out = _run(self.items("validating", {"type": "ClusterIP"}, [self.slice_to("10.42.0.7")], [running]))
+        self.assertFalse([i for i in out if i.startswith("ADM-")])
+
+    def test_unreadable_endpointslices_are_listed_as_not_reviewed(self):
+        from k8s_readonly_audit import collect
+        hooks = _webhook_config("mutating", SECRETS_AND_PODS, service=self.SERVICE)
+        key = "mutatingwebhookconfigurations.admissionregistration.k8s.io"
+
+        class Kube:
+            context, calls = "test", 0
+
+            def run(self, *args):
+                if args[0] == "version":
+                    return True, '{"serverVersion": {"gitVersion": "v1.30.4"}}', ""
+                if args[:2] == ("get", key):
+                    return True, json.dumps({"items": hooks[key]}), ""
+                if args[:2] == ("get", "secrets"):
+                    return True, "NAMESPACE NAME TYPE DATA AGE\n", ""
+                return True, '{"items": []}', ""
+
+            def get_json(self, resource, namespaces=None):
+                if resource == "endpointslices.discovery.k8s.io":
+                    return [], "not allowed for this account (forbidden)"
+                return [], None
+
+        snap = collect.collect(Kube())
+        self.assertIn("MutatingWebhookConfiguration hook / webhook hook.example",
+                      snap["unreadable"]["webhook endpoints"])
+
+
+class WebhookTakeover(unittest.TestCase):
+    """Accounts that can replace what runs behind a webhook's Service (reported by musehunt15, 19 Dec 2026)."""
+
+    def run_case(self, binding_namespace="policy", rules=SECRETS_AND_PODS, grant=True):
+        items = _webhook_config("mutating", rules, service={"namespace": "policy", "name": "gate"})
+        items["services"] = [{"metadata": meta("gate", "policy"), "spec": {"selector": {"app": "gate"}}}]
+        items["roles.rbac.authorization.k8s.io"] = [{"metadata": meta("deployer", binding_namespace), "rules": [
+            {"apiGroups": ["apps"], "resources": ["deployments"], "verbs": ["get", "update", "patch"]},
+            {"apiGroups": [""], "resources": ["services"], "verbs": ["update", "patch"]}]}]
+        items["rolebindings.rbac.authorization.k8s.io"] = [{"metadata": meta("alice", binding_namespace), "roleRef": {
+            "kind": "Role", "name": "deployer"}, "subjects": [{"kind": "User", "name": "alice"}]}] if grant else []
+        return {k: v for k, v in _run(_snapshot(items)).items() if k.startswith("ADM-")}
+
+    def test_write_access_in_webhook_namespace(self):
+        out = self.run_case()
+        self.assertEqual(list(out), ["ADM-06"])
+        self.assertEqual(out["ADM-06"]["severity"], "high")
+        item = out["ADM-06"]["items"][0]
+        for part in ("User alice", "update deployments", "patch services", "namespace policy",
+                     "MutatingWebhookConfiguration hook"):
+            self.assertIn(part, item)
+
+    def test_grant_elsewhere_or_harmless_webhook(self):
+        self.assertEqual(self.run_case(binding_namespace="apps"), {})
+        events = [{"apiGroups": [""], "resources": ["events"], "operations": ["CREATE"]}]
+        self.assertEqual(self.run_case(rules=events), {})
+        self.assertEqual(self.run_case(grant=False), {})

@@ -76,7 +76,8 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     shared = argparse.ArgumentParser(add_help=False)
     shared.add_argument("-o", "--out", default="k8s-audit-out", help="output folder (default: k8s-audit-out)")
-    shared.add_argument("--include-system", action="store_true", help="also report on kube-system and system accounts")
+    shared.add_argument("--include-system", action="store_true", help="also report on kube-system and system accounts "
+                        "(a namespace named with -n is always reported on)")
     shared.add_argument("--fail-on", choices=SEVERITIES[:4], help="exit with 1 when a finding of this severity or "
                         "higher exists (for pipelines)")
 

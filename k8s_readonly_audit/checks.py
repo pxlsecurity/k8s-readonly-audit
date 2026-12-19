@@ -4,7 +4,9 @@ import re
 from collections import defaultdict
 
 SEVERITIES = ["critical", "high", "medium", "low", "info"]
-SYSTEM_NAMESPACES = {"kube-system", "kube-public", "kube-node-lease"}
+# Left out unless --include-system or named with -n. kube-public and kube-node-lease are reviewed like any namespace
+# (report, 19 Dec 2026).
+SYSTEM_NAMESPACES = {"kube-system"}
 DEFAULT_PUBLIC_ROLES = {"system:public-info-viewer", "system:discovery", "system:basic-user",
                         "system:service-account-issuer-discovery", "system:openshift:public-info-viewer"}
 DANGEROUS_CAPS = {"SYS_ADMIN", "NET_ADMIN", "SYS_PTRACE", "SYS_MODULE", "DAC_READ_SEARCH", "DAC_OVERRIDE", "SYS_RAWIO",
@@ -90,10 +92,16 @@ def _subject(subject):
     return f"{subject['kind']} {subject['name']}"
 
 
-def _is_system_subject(subject):
+def _skip_namespace(snap, namespace, include_system):
+    """System namespaces are left out by default, unless the review was limited to them with -n."""
+    return namespace in SYSTEM_NAMESPACES and not include_system \
+        and namespace not in (snap.get("namespaces_filter") or [])
+
+
+def _is_system_subject(subject, requested=()):
     name = subject["name"]
     if subject["kind"] == "ServiceAccount":
-        return subject.get("namespace") in SYSTEM_NAMESPACES
+        return subject.get("namespace") in SYSTEM_NAMESPACES and subject.get("namespace") not in requested
     return name.startswith("system:") and name not in ("system:anonymous", "system:unauthenticated",
                                                        "system:authenticated", "system:serviceaccounts")
 
@@ -161,7 +169,7 @@ def check_rbac(snap, include_system):
             public_ok = ref["kind"] == "ClusterRole" and ref["name"] in DEFAULT_PUBLIC_ROLES \
                 and _is_harmless_public_role(role)
             to_everyone = subject["name"] in ("system:authenticated", "system:serviceaccounts")
-            system = _is_system_subject(subject)
+            system = _is_system_subject(subject, snap.get("namespaces_filter") or ())
             if subject["name"] in ("system:anonymous", "system:unauthenticated") and not public_ok:
                 anonymous.append(label)
                 continue
@@ -254,66 +262,110 @@ def _claimed_volume(volumes, namespace, claim_name):
                  if v.get("claimRef") == {"namespace": namespace, "name": claim_name}), None)
 
 
+WORKLOAD_KINDS = {"deployments": "Deployment", "daemonsets": "DaemonSet", "statefulsets": "StatefulSet",
+                  "replicasets": "ReplicaSet", "jobs": "Job", "cronjobs": "CronJob"}
+
+
+def _workload_index(snap):
+    res = snap["resources"]
+    return {(kind, w["namespace"], w["name"]): w for key, kind in WORKLOAD_KINDS.items() for w in res.get(key, [])}
+
+
+def _top_owner(objects, pod):
+    """The workload that owns a pod, following ReplicaSet -> Deployment and Job -> CronJob through what was read."""
+    if not pod.get("owner"):
+        return None
+    kind, name = pod["owner"][0]["kind"], pod["owner"][0]["name"]
+    if (kind, pod["namespace"], name) not in objects:
+        return None
+    for _ in range(5):
+        owners = objects.get((kind, pod["namespace"], name), {}).get("owner") or []
+        if not owners or (owners[0]["kind"], pod["namespace"], owners[0]["name"]) not in objects:
+            break
+        kind, name = owners[0]["kind"], owners[0]["name"]
+    return kind, pod["namespace"], name
+
+
+def _review_pod(pod, name, buckets, volumes):
+    if pod["hostNetwork"]:
+        buckets["host-ns"].append(f"{name}: hostNetwork")
+    if pod["hostPID"]:
+        buckets["host-ns"].append(f"{name}: hostPID")
+    if pod["hostIPC"]:
+        buckets["host-ns"].append(f"{name}: hostIPC")
+    mounts = defaultdict(list)
+    for container in pod["containers"] + pod["initContainers"]:
+        for mount in container.get("volumeMounts") or []:
+            mounts[mount.get("name")].append(bool(mount.get("readOnly")))
+    for volume in pod["hostPaths"]:
+        # Read-only does not lower the severity: reading /etc/kubernetes or kubelet credentials is enough.
+        note = " (read-only)" if mounts.get(volume.get("name")) and all(mounts[volume.get("name")]) else ""
+        key = "hostpath-sensitive" if is_sensitive_host_path(volume["path"]) else "hostpath"
+        buckets[key].append(f"{name}: {volume['path']}{note}")
+    for claim in pod.get("claims", []):
+        pv = _claimed_volume(volumes, pod["namespace"], claim["claimName"])
+        if pv and pv["source"]["kind"] in ("hostPath", "local") and is_sensitive_host_path(pv["source"]["path"]):
+            # Ordinary node folders behind a volume are normal local storage and are not reported.
+            ro = claim.get("readOnly") or (mounts.get(claim.get("name")) and all(mounts[claim.get("name")]))
+            buckets["hostpath-sensitive"].append(
+                f"{name}: {pv['source']['path']} through PersistentVolumeClaim {claim['claimName']} -> "
+                f"PersistentVolume {pv['name']} ({pv['source']['kind']})" + (" (read-only)" if ro else ""))
+    if pod["serviceAccount"] == "default" and pod["automount"] is not False:
+        buckets["default-token"].append(name)
+    for container in pod["containers"] + pod["initContainers"]:
+        label = f"{name} (container {container['name']})"
+        ctx = container["securityContext"]
+        if ctx.get("privileged"):
+            buckets["privileged"].append(label)
+        added = [c.upper().replace("CAP_", "") for c in (ctx.get("capabilities") or {}).get("add") or []]
+        risky = sorted(set(added) & DANGEROUS_CAPS)
+        if risky:
+            buckets["caps"].append(f"{label}: {', '.join(risky)}")
+        if ctx.get("allowPrivilegeEscalation") is not False and not ctx.get("privileged"):
+            buckets["escalation"].append(label)
+        run_as_user = _effective(container, pod, "runAsUser")
+        if run_as_user == 0 or (run_as_user is None and _effective(container, pod, "runAsNonRoot") is not True):
+            buckets["root"].append(label + (": runAsUser 0" if run_as_user == 0 else ""))
+        if not container["limits"]:
+            buckets["limits"].append(label)
+        image = container["image"]
+        tag = image.rsplit("/", 1)[-1]
+        if "@sha256:" not in image and (":" not in tag or tag.endswith(":latest")):
+            buckets["latest"].append(f"{label}: {image}")
+        for port in container["ports"]:
+            if port.get("hostPort"):
+                buckets["hostport"].append(f"{label}: host port {port['hostPort']}")
+        for env in container["env"]:
+            if env.get("finding"):
+                buckets["env"].append(f"{label}: {env['name']} = {env['finding']['masked']} ({env['finding']['reason']})")
+
+
 def check_pods(snap, include_system):
     buckets = defaultdict(list)
     volumes = _storage_index(snap)
+    objects = _workload_index(snap)
+    running = set()
     for pod in snap["resources"].get("pods", []):
-        if pod["namespace"] in SYSTEM_NAMESPACES and not include_system:
+        if _skip_namespace(snap, pod["namespace"], include_system):
             continue
         if pod.get("phase") in ("Succeeded", "Failed"):
             continue
-        name = workload(pod)
-        if pod["hostNetwork"]:
-            buckets["host-ns"].append(f"{name}: hostNetwork")
-        if pod["hostPID"]:
-            buckets["host-ns"].append(f"{name}: hostPID")
-        if pod["hostIPC"]:
-            buckets["host-ns"].append(f"{name}: hostIPC")
-        mounts = defaultdict(list)
-        for container in pod["containers"] + pod["initContainers"]:
-            for mount in container.get("volumeMounts") or []:
-                mounts[mount.get("name")].append(bool(mount.get("readOnly")))
-        for volume in pod["hostPaths"]:
-            # Read-only does not lower the severity: reading /etc/kubernetes or kubelet credentials is enough.
-            note = " (read-only)" if mounts.get(volume.get("name")) and all(mounts[volume.get("name")]) else ""
-            key = "hostpath-sensitive" if is_sensitive_host_path(volume["path"]) else "hostpath"
-            buckets[key].append(f"{name}: {volume['path']}{note}")
-        for claim in pod.get("claims", []):
-            pv = _claimed_volume(volumes, pod["namespace"], claim["claimName"])
-            if pv and pv["source"]["kind"] in ("hostPath", "local") and is_sensitive_host_path(pv["source"]["path"]):
-                # Ordinary node folders behind a volume are normal local storage and are not reported.
-                ro = claim.get("readOnly") or (mounts.get(claim.get("name")) and all(mounts[claim.get("name")]))
-                buckets["hostpath-sensitive"].append(
-                    f"{name}: {pv['source']['path']} through PersistentVolumeClaim {claim['claimName']} -> "
-                    f"PersistentVolume {pv['name']} ({pv['source']['kind']})" + (" (read-only)" if ro else ""))
-        if pod["serviceAccount"] == "default" and pod["automount"] is not False:
-            buckets["default-token"].append(name)
-        for container in pod["containers"] + pod["initContainers"]:
-            label = f"{name} (container {container['name']})"
-            ctx = container["securityContext"]
-            if ctx.get("privileged"):
-                buckets["privileged"].append(label)
-            added = [c.upper().replace("CAP_", "") for c in (ctx.get("capabilities") or {}).get("add") or []]
-            risky = sorted(set(added) & DANGEROUS_CAPS)
-            if risky:
-                buckets["caps"].append(f"{label}: {', '.join(risky)}")
-            if ctx.get("allowPrivilegeEscalation") is not False and not ctx.get("privileged"):
-                buckets["escalation"].append(label)
-            run_as_user = _effective(container, pod, "runAsUser")
-            if run_as_user == 0 or (run_as_user is None and _effective(container, pod, "runAsNonRoot") is not True):
-                buckets["root"].append(label + (": runAsUser 0" if run_as_user == 0 else ""))
-            if not container["limits"]:
-                buckets["limits"].append(label)
-            image = container["image"]
-            tag = image.rsplit("/", 1)[-1]
-            if "@sha256:" not in image and (":" not in tag or tag.endswith(":latest")):
-                buckets["latest"].append(f"{label}: {image}")
-            for port in container["ports"]:
-                if port.get("hostPort"):
-                    buckets["hostport"].append(f"{label}: host port {port['hostPort']}")
-            for env in container["env"]:
-                if env.get("finding"):
-                    buckets["env"].append(f"{label}: {env['name']} = {env['finding']['masked']} ({env['finding']['reason']})")
+        owner = _top_owner(objects, pod)
+        if owner:
+            running.add(owner)
+        name = f"{pod['namespace']}/{owner[0]}/{owner[2]}" if owner else workload(pod)
+        _review_pod(pod, name, buckets, volumes)
+    # Workload templates without a running pod: a CronJob between runs, a Deployment scaled to 0 (report, 19 Dec 2026).
+    for (kind, namespace, wname), obj in sorted(objects.items()):
+        if _skip_namespace(snap, namespace, include_system) or (kind, namespace, wname) in running:
+            continue
+        if (kind, (obj["owner"] or [{}])[0].get("kind")) in (("ReplicaSet", "Deployment"), ("Job", "CronJob")):
+            continue          # same template as its owner
+        if kind == "Job" and obj.get("finished"):
+            continue
+        note = f"schedule {obj.get('schedule')}" + (", suspended" if obj.get("suspend") else "") \
+            if kind == "CronJob" else "no running pod"
+        _review_pod(obj["template"], f"{namespace}/{kind}/{wname} ({note})", buckets, volumes)
     spec = [
         ("POD-01", "privileged", "critical", "Privileged containers",
          "A privileged container has full access to the node: it can read every other pod's data and take over the host.",
@@ -362,7 +414,7 @@ def check_network(snap, include_system):
     res, out = snap["resources"], []
     policies = {p["namespace"] for p in res.get("networkpolicies", [])}
     with_pods = {p["namespace"] for p in res.get("pods", []) if p.get("phase") not in ("Succeeded", "Failed")}
-    open_ns = sorted(ns for ns in with_pods - policies if include_system or ns not in SYSTEM_NAMESPACES)
+    open_ns = sorted(ns for ns in with_pods - policies if not _skip_namespace(snap, ns, include_system))
     if open_ns and "networkpolicies" not in snap["unreadable"]:
         out.append(finding("NET-01", "medium", "Namespaces without any network policy",
                            "Without a NetworkPolicy every pod in the cluster can connect to these pods, so one "
@@ -370,7 +422,7 @@ def check_network(snap, include_system):
                            "Add a default-deny policy per namespace and allow the connections that are needed.", open_ns))
     exposed = []
     for svc in res.get("services", []):
-        if svc["namespace"] in SYSTEM_NAMESPACES and not include_system:
+        if _skip_namespace(snap, svc["namespace"], include_system):
             continue
         ports = ", ".join(str(p.get("nodePort") or p.get("port")) for p in svc["ports"])
         if svc["type"] == "LoadBalancer":
@@ -412,7 +464,7 @@ def check_namespaces(snap, include_system):
 def check_data(snap, include_system):
     out, in_configmaps = [], []
     for cm in snap["resources"].get("configmaps", []):
-        if cm["namespace"] in SYSTEM_NAMESPACES and not include_system:
+        if _skip_namespace(snap, cm["namespace"], include_system):
             continue
         for hit in cm["findings"]:
             in_configmaps.append(f"{cm['namespace']}/{cm['name']} key {hit['key']}: {hit['masked']} ({hit['reason']})")
@@ -450,43 +502,135 @@ def check_access(snap, include_system):
     return out
 
 
-# Resources whose admission requests carry credentials or decide what runs (report, 19 Dec 2026).
-ADMISSION_SENSITIVE = {"secrets", "pods", "configmaps", "serviceaccounts"}
+# Resources whose admission requests carry credentials or decide what runs, by API group (reports, 19 Dec 2026).
+ADMISSION_SENSITIVE = {("", "secrets"), ("", "pods"), ("", "configmaps"), ("", "serviceaccounts"),
+                       ("authentication.k8s.io", "tokenreviews"),
+                       ("authorization.k8s.io", "subjectaccessreviews"),
+                       ("authorization.k8s.io", "localsubjectaccessreviews"),
+                       ("certificates.k8s.io", "certificatesigningrequests")}
+REVIEW_RESOURCES = {"tokenreviews", "subjectaccessreviews", "localsubjectaccessreviews"}
+# Rights in a webhook's namespace that let someone put their own code behind its Service.
+TAKEOVER_RIGHTS = [("apps", ("deployments", "daemonsets", "statefulsets", "replicasets"), ("create", "update", "patch")),
+                   ("", ("pods",), ("create",)),
+                   ("", ("pods/exec", "pods/attach"), ("create",)),
+                   ("", ("services",), ("update", "patch")),
+                   ("", ("endpoints",), ("create", "update", "patch")),
+                   ("discovery.k8s.io", ("endpointslices",), ("create", "update", "patch"))]
 
 
-def _webhook_covers_sensitive(webhook):
+def _webhook_sensitive_resources(webhook):
+    found = set()
     for rule in webhook["rules"]:
-        if not ({"", "*"} & set(rule["apiGroups"])):
+        groups = set(rule["apiGroups"])
+        for resource in rule["resources"]:
+            base = resource.split("/", 1)[0]
+            found |= {name for group, name in ADMISSION_SENSITIVE
+                      if (group in groups or "*" in groups) and base in (name, "*")}
+    return found
+
+
+def _webhooks(res):
+    for kind, key in (("mutating", "mutatingwebhookconfigurations"), ("validating", "validatingwebhookconfigurations")):
+        for config in res.get(key, []):
+            for webhook in config.get("webhooks", []):
+                label = f"{kind.capitalize()}WebhookConfiguration {config['name']} / webhook {webhook['name']}"
+                yield kind, label, webhook
+
+
+def service_backed_sensitive_webhooks(res):
+    """Labels of webhooks that receive sensitive resources through an in-cluster Service reference."""
+    return [label for _, label, hook in _webhooks(res)
+            if hook["clientConfig"].get("service") and _webhook_sensitive_resources(hook)]
+
+
+def _service_outside(snap, ref):
+    """A description when a Service used by a webhook or APIService leads outside the cluster, else None."""
+    res = snap["resources"]
+    svc = next((s for s in res.get("services", [])
+                if (s["namespace"], s["name"]) == (ref.get("namespace"), ref.get("name"))), None)
+    if svc is None:
+        return None
+    where = f"Service {svc['namespace']}/{svc['name']}"
+    if svc["type"] == "ExternalName":
+        return f"{where} of type ExternalName pointing at {svc.get('externalName') or '?'}"
+    if svc.get("selector", True) or "pods" in snap.get("unreadable", {}):
+        return None       # a selector means pods in the cluster; older snapshots do not record it
+    pod_ips = {ip for p in res.get("pods", []) for ip in p.get("podIPs") or []}
+    addresses = {a for e in res.get("endpointslices", []) if (e["namespace"], e["service"]) ==
+                 (svc["namespace"], svc["name"]) for a in e["addresses"]}
+    outside = sorted(addresses - pod_ips)
+    return f"{where} has no pod selector and sends to {', '.join(outside)}" if outside else None
+
+
+def _takeover_holders(snap, namespace, include_system):
+    """Accounts outside the webhook's own namespace that can replace what runs behind a Service in namespace."""
+    res = snap["resources"]
+    roles = {("ClusterRole", "", r["name"]): r for r in res.get("clusterroles", [])}
+    roles.update({("Role", r["namespace"], r["name"]): r for r in res.get("roles", [])})
+    holders = defaultdict(set)
+    bindings = [dict(b, namespace="") for b in res.get("clusterrolebindings", [])] + \
+        [b for b in res.get("rolebindings", []) if b["namespace"] == namespace]
+    for binding in bindings:
+        ref = binding["roleRef"]
+        if ref["kind"] == "ClusterRole" and ref["name"] == "cluster-admin":
+            continue          # reported under RBAC-03
+        role = roles.get((ref["kind"], "" if ref["kind"] == "ClusterRole" else binding["namespace"], ref["name"]))
+        if role is None:
             continue
-        if any(r.split("/", 1)[0] in ADMISSION_SENSITIVE | {"*"} for r in rule["resources"]):
-            return True
-    return False
+        for subject in binding["subjects"]:
+            if subject["kind"] == "ServiceAccount" and subject.get("namespace") == namespace:
+                continue      # the webhook's own components
+            if _is_system_subject(subject, snap.get("namespaces_filter") or ()) and not include_system:
+                continue
+            for rule in role["rules"]:
+                if not rule.get("resources"):
+                    continue
+                for group, resources, verbs in TAKEOVER_RIGHTS:
+                    if group not in rule["apiGroups"] and "*" not in rule["apiGroups"]:
+                        continue
+                    for resource in resources:
+                        if any(_resource_matches(p, resource) for p in rule["resources"]):
+                            holders[_subject(subject)] |= {f"{v} {resource}" for v in verbs
+                                                           if v in rule["verbs"] or "*" in rule["verbs"]}
+    return {who: rights for who, rights in holders.items() if rights}
 
 
 def check_admission(snap, include_system):
     """Look at how admission webhooks and API extensions are wired, not at whether they exist."""
     res = snap["resources"]
     external = {"mutating": [], "validating": []}
-    weak_tls, fail_open, warn_only = [], [], []
-    for kind, key in (("mutating", "mutatingwebhookconfigurations"), ("validating", "validatingwebhookconfigurations")):
-        for config in res.get(key, []):
-            for webhook in config.get("webhooks", []):
-                client = webhook["clientConfig"]
-                label = f"{kind.capitalize()}WebhookConfiguration {config['name']} / webhook {webhook['name']}"
-                sensitive = _webhook_covers_sensitive(webhook)
-                if client.get("url"):
-                    if sensitive:
-                        external[kind].append(f"{label}: sends requests to {client['url']}")
-                    if not client.get("caBundle"):
-                        weak_tls.append(f"{label}: {client['url']} with no caBundle (any certificate the API server "
-                                        "trusts is accepted)")
-                if kind == "validating" and sensitive and webhook.get("failurePolicy") == "Ignore":
-                    fail_open.append(f"{label}: failurePolicy Ignore")
+    weak_tls, fail_open, warn_only, takeover, outside_api = [], [], [], [], []
+    for kind, label, webhook in _webhooks(res):
+        client = webhook["clientConfig"]
+        sensitive = _webhook_sensitive_resources(webhook)
+        # Kubernetes 1.37 and later leave these review requests out of admission by default; older clusters send them.
+        note = " (token and access reviews; sent to webhooks on clusters before Kubernetes 1.37 or when re-enabled)" \
+            if sensitive and sensitive <= REVIEW_RESOURCES else ""
+        if client.get("url"):
+            if sensitive:
+                external[kind].append(f"{label}: sends {', '.join(sorted(sensitive))} to {client['url']}{note}")
+            if not client.get("caBundle"):
+                weak_tls.append(f"{label}: {client['url']} with no caBundle (any certificate the API server "
+                                "trusts is accepted)")
+        elif client.get("service") and sensitive:
+            outside = _service_outside(snap, client["service"])
+            if outside:
+                external[kind].append(f"{label}: sends {', '.join(sorted(sensitive))} to {outside}{note}")
+            else:
+                namespace = client["service"]["namespace"]
+                for who, rights in sorted(_takeover_holders(snap, namespace, include_system).items()):
+                    takeover.append(f"{who} can {', '.join(sorted(rights))} in namespace {namespace}, where "
+                                    f"Service {namespace}/{client['service']['name']} serves {label}")
+        if kind == "validating" and sensitive and webhook.get("failurePolicy") == "Ignore":
+            fail_open.append(f"{label}: failurePolicy Ignore")
     for service in res.get("apiservices", []):
         if service.get("insecureSkipTLSVerify"):
             target = f"service {service['service']['namespace']}/{service['service']['name']}" \
                 if service.get("service") else "local"
             weak_tls.append(f"APIService {service['name']} ({target}): insecureSkipTLSVerify true")
+        outside = _service_outside(snap, service["service"]) if service.get("service") else None
+        if outside:
+            outside_api.append(f"APIService {service['name']}: {outside}")
     for binding in res.get("validatingadmissionpolicybindings", []):
         actions = binding.get("validationActions") or []
         if "Deny" not in actions:
@@ -495,17 +639,21 @@ def check_admission(snap, include_system):
     out = []
     if external["mutating"]:
         out.append(finding("ADM-01", "critical", "Mutating webhooks that send pods or secrets outside the cluster",
-                           "The API server sends every matching object, including secret values and pod specs, to "
-                           "this address and applies the changes it returns. Whoever controls the address can read "
-                           "credentials and change what runs in the cluster.",
-                           "Run the webhook as an in-cluster Service, or narrow its rules so it does not receive "
-                           "secrets, pods, ConfigMaps or service accounts.", external["mutating"]))
+                           "The API server sends every matching object, including secret values, pod specs and "
+                           "token reviews, to this address and applies the changes it returns. Whoever controls the "
+                           "address can read credentials and change what runs in the cluster. A Service of type "
+                           "ExternalName or without a pod selector counts as outside.",
+                           "Run the webhook as pods in the cluster behind a Service with a selector, or narrow its "
+                           "rules so it does not receive secrets, pods, ConfigMaps, service accounts, token or "
+                           "access reviews or certificate requests.", external["mutating"]))
     if external["validating"]:
         out.append(finding("ADM-02", "high", "Validating webhooks that send pods or secrets outside the cluster",
-                           "The API server sends every matching object, including secret values, to this address. "
-                           "Whoever controls it can read them and block or allow changes.",
-                           "Run the webhook as an in-cluster Service, or narrow its rules so it does not receive "
-                           "secrets, pods, ConfigMaps or service accounts.", external["validating"]))
+                           "The API server sends every matching object, including secret values and token reviews, "
+                           "to this address. Whoever controls it can read them and block or allow changes. A Service "
+                           "of type ExternalName or without a pod selector counts as outside.",
+                           "Run the webhook as pods in the cluster behind a Service with a selector, or narrow its "
+                           "rules so it does not receive secrets, pods, ConfigMaps, service accounts, token or "
+                           "access reviews or certificate requests.", external["validating"]))
     if weak_tls:
         out.append(finding("ADM-03", "high", "Webhooks and API extensions with weak TLS checks",
                            "Without a pinned caBundle, or with insecureSkipTLSVerify, someone who can intercept the "
@@ -524,6 +672,19 @@ def check_admission(snap, include_system):
                            "block them.",
                            "Add Deny to validationActions once the policy has been checked against existing "
                            "workloads.", warn_only))
+    if takeover:
+        out.append(finding("ADM-06", "high", "Webhooks on pods or secrets that other accounts can take over",
+                           "These accounts can change the workloads, Service or endpoints behind a webhook that "
+                           "receives secrets or pods. With that they can read the requests and, for a mutating "
+                           "webhook, change what runs in the cluster.",
+                           "Run webhooks in a namespace of their own and give no one outside the operator team "
+                           "write access there.", takeover))
+    if outside_api:
+        out.append(finding("ADM-07", "high", "API extensions served from outside the cluster",
+                           "Requests for this API group, with the caller's identity, are forwarded to an address "
+                           "outside the cluster.",
+                           "Serve the API extension from pods in the cluster behind a Service with a selector.",
+                           outside_api))
     return out
 
 
