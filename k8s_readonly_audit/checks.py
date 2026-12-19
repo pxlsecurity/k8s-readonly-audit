@@ -92,9 +92,30 @@ def workload(pod):
     return f"{pod['namespace']}/{kind}/{name}"
 
 
+def _service_account_identity(subject):
+    """(namespace, name) for a service account subject, name None for all service accounts of a namespace.
+
+    Service accounts can also be named as User system:serviceaccount:<ns>:<name> and Group
+    system:serviceaccounts:<ns> (report, 19 Dec 2026)."""
+    kind, name = subject["kind"], subject["name"]
+    if kind == "ServiceAccount":
+        return subject.get("namespace") or "", name
+    parts = name.split(":")
+    if kind == "User" and len(parts) == 4 and parts[:2] == ["system", "serviceaccount"] and parts[2] and parts[3]:
+        return parts[2], parts[3]
+    if kind == "Group" and len(parts) == 3 and parts[:2] == ["system", "serviceaccounts"] and parts[2]:
+        return parts[2], None
+    return None
+
+
 def _subject(subject):
-    if subject["kind"] == "ServiceAccount":
-        return f"ServiceAccount {subject.get('namespace') or '?'}/{subject['name']}"
+    identity = _service_account_identity(subject)
+    if identity and subject["kind"] == "ServiceAccount":
+        return f"ServiceAccount {identity[0] or '?'}/{identity[1]}"
+    if identity and identity[1]:
+        return f"ServiceAccount {identity[0]}/{identity[1]} (as User {subject['name']})"
+    if identity:
+        return f"every ServiceAccount in namespace {identity[0]} (Group {subject['name']})"
     return f"{subject['kind']} {subject['name']}"
 
 
@@ -106,8 +127,9 @@ def _skip_namespace(snap, namespace, include_system):
 
 def _is_system_subject(subject, requested=()):
     name = subject["name"]
-    if subject["kind"] == "ServiceAccount":
-        return subject.get("namespace") in SYSTEM_NAMESPACES and subject.get("namespace") not in requested
+    identity = _service_account_identity(subject)
+    if identity:
+        return identity[0] in SYSTEM_NAMESPACES and identity[0] not in requested
     return name.startswith("system:") and name not in ("system:anonymous", "system:unauthenticated",
                                                        "system:authenticated", "system:serviceaccounts")
 
@@ -176,6 +198,8 @@ def check_rbac(snap, include_system):
                 and _is_harmless_public_role(role)
             to_everyone = subject["name"] in ("system:authenticated", "system:serviceaccounts")
             system = _is_system_subject(subject, snap.get("namespaces_filter") or ())
+            identity = _service_account_identity(subject)
+            namespace_group = bool(identity) and identity[1] is None
             if subject["name"] in ("system:anonymous", "system:unauthenticated") and not public_ok:
                 anonymous.append(label)
                 continue
@@ -188,10 +212,16 @@ def check_rbac(snap, include_system):
                     and subject["name"] != "system:masters":
                 admins.append(label if binding["scope"] == "cluster"
                               else f"{label}: full administrator rights in this namespace")
-            if subject["kind"] == "ServiceAccount" and subject["name"] == "default" and (include_system or not system):
+            if identity and identity[1] == "default" and (include_system or not system):
                 default_sa.append(label)
-            if role is None or (system and not include_system) or builtin_system and not include_system and not to_everyone:
+            # A namespace's service-account group shares the grant with every workload identity there: reported under
+            # RBAC-02 when the grant is one of the dangerous ones below.
+            if namespace_group and builtin_admin and (include_system or not system) and not public_ok:
+                everyone.append(label)
+            if role is None or (system and not include_system) or \
+                    builtin_system and not include_system and not (to_everyone or namespace_group):
                 continue
+            before = len(wildcard) + len(secret_readers) + len(escalators)
             for rule in role["rules"]:
                 if "*" in rule["verbs"] and "*" in rule["resources"] and not builtin_admin:
                     wildcard.append(label)
@@ -206,6 +236,8 @@ def check_rbac(snap, include_system):
                         _grants(rule, ("get", "create"), ("nodes/proxy",)):
                     if not builtin_admin and ref["name"] not in ("admin", "edit"):
                         escalators.append(label)
+            if namespace_group and len(wildcard) + len(secret_readers) + len(escalators) > before and not public_ok:
+                everyone.append(label)
     if anonymous:
         out.append(finding("RBAC-01", "critical", "Permissions granted to callers who have not signed in",
                            "Anyone who can reach the API server gets these permissions without any credentials.",
@@ -213,8 +245,8 @@ def check_rbac(snap, include_system):
                            "system:anonymous or system:unauthenticated.", anonymous))
     if everyone:
         out.append(finding("RBAC-02", "high", "Permissions granted to every signed-in account or every service account",
-                           "Every user and every workload in the cluster inherits these permissions, including "
-                           "workloads that were compromised.",
+                           "Every user and every workload in the cluster, or every workload identity in the named "
+                           "namespace, inherits these permissions, including workloads that were compromised.",
                            "Bind the role to the specific users, groups or service accounts that need it.", everyone))
     if admins:
         out.append(finding("RBAC-03", "high", "Accounts with full administrator rights (cluster-admin)",
@@ -650,13 +682,32 @@ def _service_outside(snap, ref):
     selector = selector if isinstance(selector, dict) else {}     # older snapshots only kept whether there was one
     local = [p for p in pods if p["namespace"] == svc["namespace"]]
     trusted = [p for p in local if all((p.get("labels") or {}).get(k) == v for k, v in selector.items())]
-    addresses = {a for e in res.get("endpointslices", []) if (e["namespace"], e["service"]) ==
-                 (svc["namespace"], svc["name"]) for a in e["addresses"]}
-    outside = sorted(addresses - {ip for p in trusted for ip in p.get("podIPs") or []})
-    if not outside:
-        return None
+    ready, fallback = set(), set()
+    for piece in res.get("endpointslices", []):
+        if (piece["namespace"], piece["service"]) != (svc["namespace"], svc["name"]):
+            continue
+        # Snapshots written before conditions were kept list ready addresses only.
+        for endpoint in piece.get("endpoints") or [{"addresses": piece.get("addresses") or [], "ready": True}]:
+            if endpoint.get("ready", True):
+                ready |= set(endpoint["addresses"])
+            elif endpoint.get("serving") and endpoint.get("terminating"):
+                # kube-proxy sends traffic to serving, terminating endpoints when no endpoint is ready.
+                fallback |= set(endpoint["addresses"])
+    trusted_ips = {ip for p in trusted for ip in p.get("podIPs") or []}
     owners = {ip: f"{p['namespace']}/{p['name']}" for p in pods for ip in p.get("podIPs") or []}
-    targets = ", ".join(f"{a} (pod {owners[a]})" if a in owners else a for a in outside)
+
+    def describe(addresses):
+        return ", ".join(f"{a} (pod {owners[a]})" if a in owners else a for a in sorted(addresses))
+
+    outside, late = ready - trusted_ips, fallback - trusted_ips - ready
+    if not outside and not late:
+        return None
+    parts = [describe(outside)] if outside else []
+    if late:
+        # Flagged even while a ready pod exists: the endpoint takes the traffic as soon as no ready one is left.
+        when = "once the ready endpoints go away" if ready else "now, as no endpoint is ready"
+        parts.append(f"{describe(late)} (serving while terminating; receives traffic {when})")
+    targets = "; ".join(parts)
     if not selector:
         note = "has no pod selector"
     elif not trusted:
@@ -682,7 +733,8 @@ def _takeover_holders(snap, namespace, include_system):
         if role is None:
             continue
         for subject in binding["subjects"]:
-            if subject["kind"] == "ServiceAccount" and subject.get("namespace") == namespace:
+            identity = _service_account_identity(subject)
+            if identity and identity[0] == namespace:
                 continue      # the webhook's own components
             if _is_system_subject(subject, snap.get("namespaces_filter") or ()) and not include_system:
                 continue

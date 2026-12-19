@@ -132,14 +132,19 @@ def _workload_cleaner(kind):
 
 
 def clean_endpointslice(item):
-    """The Service it belongs to and its addresses: enough to tell in-cluster from outside endpoints."""
+    """The Service it belongs to and its addresses with their conditions: enough to tell in-cluster from outside
+    endpoints and which of them receive traffic."""
     meta = item.get("metadata") or {}
+    endpoints = []
+    for endpoint in item.get("endpoints") or []:
+        conditions = endpoint.get("conditions") or {}
+        ready = conditions.get("ready") is not False                  # unset counts as ready
+        serving = conditions.get("serving")
+        endpoints.append({"addresses": sorted(endpoint.get("addresses") or []), "ready": ready,
+                          "serving": ready if serving is None else bool(serving),
+                          "terminating": bool(conditions.get("terminating"))})
     return {"name": meta.get("name", ""), "namespace": meta.get("namespace", ""),
-            "service": (meta.get("labels") or {}).get("kubernetes.io/service-name", ""),
-            # Only ready endpoints receive traffic; ready unset counts as ready.
-            "addresses": sorted({a for e in item.get("endpoints") or []
-                                 if (e.get("conditions") or {}).get("ready") is not False
-                                 for a in e.get("addresses") or []})}
+            "service": (meta.get("labels") or {}).get("kubernetes.io/service-name", ""), "endpoints": endpoints}
 
 
 def clean_configmap(item):

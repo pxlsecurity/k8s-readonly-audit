@@ -1118,3 +1118,103 @@ class ClaimTemplates(unittest.TestCase):
         out = self.pods([self.vct({"matchLabels": {"disk": "node-etc"}})], pvs)
         self.assertEqual(out["POD-02"], ["shop/StatefulSet/db (claim template data): /etc/kubernetes through "
                                          "PersistentVolume node-etc (local, bound to claim data-db-0)"])
+
+
+class ServiceAccountNames(unittest.TestCase):
+    """Service accounts named as User or Group were treated as system (reported by musehunt15, 19 Dec 2026)."""
+
+    def run_rbac(self, subjects, role="cluster-admin", rules=None, include_system=False):
+        rules = rules or [{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}]
+        items = {"clusterroles.rbac.authorization.k8s.io": [{"metadata": meta(role), "rules": rules}],
+                 "clusterrolebindings.rbac.authorization.k8s.io": [{"metadata": meta("b"), "roleRef": {
+                     "kind": "ClusterRole", "name": role}, "subjects": subjects}]}
+        return {k: v for k, v in _run(_snapshot(items), include_system).items() if k.startswith("RBAC-")}
+
+    GROUP = {"kind": "Group", "name": "system:serviceaccounts:prod"}
+    USER = {"kind": "User", "name": "system:serviceaccount:prod:ci"}
+
+    def test_cluster_admin(self):
+        out = self.run_rbac([self.GROUP])
+        self.assertEqual(sorted(out), ["RBAC-02", "RBAC-03"])
+        self.assertIn("every ServiceAccount in namespace prod", out["RBAC-03"]["items"][0])
+        out = self.run_rbac([self.USER])
+        self.assertEqual(sorted(out), ["RBAC-03"])
+        self.assertIn("ServiceAccount prod/ci (as User system:serviceaccount:prod:ci)", out["RBAC-03"]["items"][0])
+
+    def test_wildcard_role_for_namespace_group(self):
+        out = self.run_rbac([self.GROUP], role="ops")
+        self.assertEqual(sorted(out), ["RBAC-02", "RBAC-04", "RBAC-05", "RBAC-06"])
+
+    def test_kube_system_forms(self):
+        subjects = [{"kind": "Group", "name": "system:serviceaccounts:kube-system"},
+                    {"kind": "User", "name": "system:serviceaccount:kube-system:ci"}]
+        self.assertEqual(self.run_rbac(subjects), {})
+        out = self.run_rbac(subjects, include_system=True)
+        self.assertEqual(len(out["RBAC-03"]["items"]), 2)
+
+    def test_harmless_grant_is_quiet(self):
+        rules = [{"apiGroups": [""], "resources": ["pods"], "verbs": ["get"]}]
+        self.assertEqual(self.run_rbac([self.GROUP], role="pod-reader", rules=rules), {})
+
+    def test_default_service_account_as_user(self):
+        out = self.run_rbac([{"kind": "User", "name": "system:serviceaccount:prod:default"}], role="pod-reader",
+                            rules=[{"apiGroups": [""], "resources": ["pods"], "verbs": ["get"]}])
+        self.assertEqual(sorted(out), ["RBAC-07"])
+
+    def test_takeover_join_understands_both_forms(self):
+        for subject, own in ((self.USER, False), (self.GROUP, False),
+                             ({"kind": "User", "name": "system:serviceaccount:policy:gate"}, True)):
+            items = _webhook_config("mutating", SECRETS_AND_PODS, service={"namespace": "policy", "name": "gate"})
+            items["services"] = [{"metadata": meta("gate", "policy"), "spec": {"selector": {"app": "gate"}}}]
+            items["clusterroles.rbac.authorization.k8s.io"] = [{"metadata": meta("deployer"), "rules": [
+                {"apiGroups": ["apps"], "resources": ["deployments"], "verbs": ["update"]}]}]
+            items["rolebindings.rbac.authorization.k8s.io"] = [{"metadata": meta("b", "policy"), "roleRef": {
+                "kind": "ClusterRole", "name": "deployer"}, "subjects": [subject]}]
+            out = _run(_snapshot(items))
+            self.assertEqual("ADM-06" in out, not own, subject)
+
+
+class TerminatingEndpoints(unittest.TestCase):
+    """Serving, terminating endpoints were dropped (reported by musehunt15, 19 Dec 2026)."""
+
+    SERVICE = {"namespace": "policy", "name": "gate"}
+
+    def endpoint(self, address, ready=False, serving=True, terminating=True):
+        return {"addresses": [address], "conditions": {"ready": ready, "serving": serving,
+                                                       "terminating": terminating}}
+
+    def snapshot(self, endpoints, kind="mutating", selector=True, pod_labels=None, own_pod=False):
+        if kind == "apiservice":
+            items = {"apiservices.apiregistration.k8s.io": [{"metadata": meta("v1.x.example"), "spec": {
+                "service": self.SERVICE, "caBundle": "Q0E="}}]}
+        else:
+            items = _webhook_config(kind, SECRETS_AND_PODS, service=self.SERVICE)
+        items["services"] = [{"metadata": meta("gate", "policy"),
+                              "spec": {"selector": {"app": "gate"}} if selector else {}}]
+        items["endpointslices.discovery.k8s.io"] = [{"metadata": meta("gate-1", "policy", labels={
+            "kubernetes.io/service-name": "gate"}), "endpoints": endpoints}]
+        running = pod("gate-1", "policy", [{"name": "c", "image": "x@sha256:1"}])
+        running["metadata"]["labels"] = {"app": "gate"} if pod_labels is None else pod_labels
+        running["status"]["podIP"] = "10.42.0.7"
+        items["pods"] = [running] if own_pod else []
+        return {k: v for k, v in _run(_snapshot(items)).items() if k.startswith("ADM-")}
+
+    def test_sole_external_terminating_endpoint(self):
+        for kind, check in (("mutating", "ADM-01"), ("validating", "ADM-02"), ("apiservice", "ADM-07")):
+            out = self.snapshot([self.endpoint("203.0.113.9")], kind)
+            self.assertEqual(list(out), [check], kind)
+            self.assertIn("203.0.113.9 (serving while terminating; receives traffic now", out[check]["items"][0])
+        out = self.snapshot([self.endpoint("203.0.113.9")], pod_labels={"app": "other"}, own_pod=True)
+        self.assertIn("matches no pod", out["ADM-01"]["items"][0])
+        out = self.snapshot([self.endpoint("203.0.113.9")], selector=False)
+        self.assertIn("no pod selector", out["ADM-01"]["items"][0])
+
+    def test_terminating_external_next_to_ready_pod_is_flagged(self):
+        out = self.snapshot([self.endpoint("10.42.0.7", ready=True, terminating=False),
+                             self.endpoint("203.0.113.9")], own_pod=True)
+        self.assertIn("once the ready endpoints go away", out["ADM-01"]["items"][0])
+
+    def test_quiet_cases(self):
+        self.assertEqual(self.snapshot([self.endpoint("203.0.113.9", serving=False)]), {})
+        self.assertEqual(self.snapshot([self.endpoint("203.0.113.9", terminating=False)]), {})
+        self.assertEqual(self.snapshot([self.endpoint("10.42.0.7")], own_pod=True), {})
