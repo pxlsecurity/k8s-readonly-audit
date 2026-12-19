@@ -276,3 +276,27 @@ class Masking(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WildcardVerbs(unittest.TestCase):
+    """A "*" verb includes escalate, bind and impersonate (report, 19 Dec 2026)."""
+
+    def ids(self, verbs, resources):
+        from k8s_readonly_audit import checks
+        snap = {"resources": {
+            "clusterroles": [{"name": "ops", "rules": [{"apiGroups": ["*"], "verbs": verbs, "resources": resources,
+                                                       "resourceNames": [], "nonResourceURLs": []}]}],
+            "clusterrolebindings": [{"name": "ops-alice", "roleRef": {"kind": "ClusterRole", "name": "ops"},
+                                     "subjects": [{"kind": "User", "name": "alice"}]}]}}
+        return sorted(f["id"] for f in checks.check_rbac(snap, False))
+
+    def test_wildcard_verb_on_rbac_and_identity_resources(self):
+        self.assertIn("RBAC-05", self.ids(["*"], ["clusterroles", "clusterrolebindings"]))
+        self.assertIn("RBAC-05", self.ids(["*"], ["roles", "rolebindings"]))
+        self.assertIn("RBAC-05", self.ids(["*"], ["users", "groups", "serviceaccounts"]))
+        self.assertIn("RBAC-05", self.ids(["escalate", "bind"], ["clusterroles"]))
+        self.assertIn("RBAC-05", self.ids(["impersonate"], ["users"]))
+
+    def test_unrelated_grants_stay_quiet(self):
+        self.assertEqual(self.ids(["get", "list"], ["pods"]), [])
+        self.assertEqual(self.ids(["*"], ["configmaps"]), [])

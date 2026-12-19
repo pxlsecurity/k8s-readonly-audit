@@ -60,6 +60,10 @@ def _is_system_subject(subject):
                                                        "system:authenticated", "system:serviceaccounts")
 
 
+IMPERSONATE_RESOURCES = ("users", "groups", "serviceaccounts", "uids", "userextras", "userextras/scopes",
+                         "userextras/remote-client-ip", "userextras/reason")
+
+
 def _grants(rule, verbs, resources):
     verb_ok = "*" in rule["verbs"] or any(v in rule["verbs"] for v in verbs)
     res = rule["resources"]
@@ -100,7 +104,10 @@ def check_rbac(snap, include_system):
                 if _grants(rule, ("get", "list", "watch"), ("secrets",)) and not rule["resourceNames"] \
                         and ref["name"] != "cluster-admin":
                     secret_readers.append(label)
-                if any(v in rule["verbs"] for v in ("escalate", "bind", "impersonate")) or \
+                # "*" in verbs includes escalate, bind and impersonate (report, 19 Dec 2026). Scoped to the resources
+                # those verbs act on, so a stray verb on an unrelated resource is not flagged.
+                if _grants(rule, ("escalate", "bind"), ("roles", "clusterroles")) or \
+                        _grants(rule, ("impersonate",), IMPERSONATE_RESOURCES) or \
                         _grants(rule, ("create",), ("serviceaccounts/token", "pods/exec", "pods/attach")) or \
                         _grants(rule, ("get", "create"), ("nodes/proxy",)):
                     if ref["name"] not in ("cluster-admin", "admin", "edit"):
