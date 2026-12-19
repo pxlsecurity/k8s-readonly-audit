@@ -845,6 +845,52 @@ class WebhookServiceDestinations(unittest.TestCase):
         return {"metadata": meta("gate-1", "policy", labels={"kubernetes.io/service-name": "gate"}),
                 "endpoints": [{"addresses": list(addresses)}]}
 
+    def gate_pod(self, namespace="policy", ip="10.42.0.7", labels=None):
+        running = pod("gate-1", namespace, [{"name": "c", "image": "x@sha256:1"}])
+        running["metadata"]["labels"] = {"app": "gate"} if labels is None else labels
+        running["status"]["podIP"] = ip
+        return running
+
+    def test_selector_service_with_extra_slice(self):
+        selector = {"type": "ClusterIP", "selector": {"app": "gate"}, "ports": [{"port": 443}]}
+        slices = [self.slice_to("10.42.0.7"),
+                  {"metadata": meta("gate-extra", "policy", labels={"kubernetes.io/service-name": "gate"}),
+                   "endpoints": [{"addresses": ["203.0.113.9"]}]}]
+        for kind, check in (("mutating", "ADM-01"), ("validating", "ADM-02")):
+            out = _run(self.items(kind, selector, slices, [self.gate_pod()]))
+            self.assertEqual([i for i in out if i.startswith("ADM-")], [check], kind)
+            self.assertIn("203.0.113.9", out[check]["items"][0])
+            self.assertIn("extra EndpointSlice", out[check]["items"][0])
+            self.assertNotIn("10.42.0.7", out[check]["items"][0])
+
+    def test_apiservice_behind_selector_service_with_extra_slice(self):
+        items = {"apiservices.apiregistration.k8s.io": [{"metadata": meta("v1.metrics.example"),
+                                                         "spec": {"service": self.SERVICE, "caBundle": "Q0E="}}],
+                 "services": [{"metadata": meta("gate", "policy"), "spec": {"selector": {"app": "gate"}}}],
+                 "endpointslices.discovery.k8s.io": [self.slice_to("10.42.0.7", "203.0.113.9")],
+                 "pods": [self.gate_pod()]}
+        out = _run(_snapshot(items))
+        self.assertIn("ADM-07", out)
+        self.assertIn("203.0.113.9", out["ADM-07"]["items"][0])
+
+    def test_dangling_selector(self):
+        out = _run(self.items("mutating", {"selector": {"app": "gate"}}, [self.slice_to("203.0.113.9")],
+                              [self.gate_pod(labels={"app": "other"})]))
+        self.assertIn("matches no pod", out["ADM-01"]["items"][0])
+
+    def test_selectorless_service_to_pod_in_another_namespace(self):
+        out = _run(self.items("validating", {"type": "ClusterIP"}, [self.slice_to("10.42.0.7")],
+                              [self.gate_pod(namespace="tenant-b")]))
+        self.assertIn("ADM-02", out)
+        self.assertIn("10.42.0.7 (pod tenant-b/gate-1)", out["ADM-02"]["items"][0])
+
+    def test_not_ready_endpoints_are_ignored(self):
+        not_ready = {"metadata": meta("gate-x", "policy", labels={"kubernetes.io/service-name": "gate"}),
+                     "endpoints": [{"addresses": ["203.0.113.9"], "conditions": {"ready": False}}]}
+        out = _run(self.items("mutating", {"selector": {"app": "gate"}}, [self.slice_to("10.42.0.7"), not_ready],
+                              [self.gate_pod()]))
+        self.assertFalse([i for i in out if i.startswith("ADM-")])
+
     def test_selectorless_service_to_outside_address(self):
         for kind, check in (("mutating", "ADM-01"), ("validating", "ADM-02")):
             out = _run(self.items(kind, {"type": "ClusterIP", "ports": [{"port": 443}]},
@@ -858,15 +904,13 @@ class WebhookServiceDestinations(unittest.TestCase):
         self.assertIn("hooks.example.net", out["ADM-01"]["items"][0])
 
     def test_selector_service_is_quiet(self):
-        running = pod("gate-1", "policy", [{"name": "c", "image": "x@sha256:1"}])
-        running["status"]["podIP"] = "10.42.0.7"
+        running = self.gate_pod()
         out = _run(self.items("mutating", {"type": "ClusterIP", "selector": {"app": "gate"}, "ports": [{"port": 443}]},
                               [self.slice_to("10.42.0.7")], [running]))
         self.assertFalse([i for i in out if i.startswith("ADM-")])
 
     def test_selectorless_service_to_pod_ips_is_quiet(self):
-        running = pod("gate-1", "policy", [{"name": "c", "image": "x@sha256:1"}])
-        running["status"]["podIP"] = "10.42.0.7"
+        running = self.gate_pod(labels={})
         out = _run(self.items("validating", {"type": "ClusterIP"}, [self.slice_to("10.42.0.7")], [running]))
         self.assertFalse([i for i in out if i.startswith("ADM-")])
 

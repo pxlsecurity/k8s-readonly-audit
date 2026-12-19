@@ -630,7 +630,11 @@ def service_backed_sensitive_webhooks(res):
 
 
 def _service_outside(snap, ref):
-    """A description when a Service used by a webhook or APIService leads outside the cluster, else None."""
+    """A description when a Service used by a webhook or APIService leads outside the cluster, else None.
+
+    The API server spreads calls over every ready endpoint of the Service, whether or not a selector created it. An
+    endpoint counts as in the cluster only when it is a pod in the Service's namespace that matches its selector
+    (any pod there for a Service without a selector). Reports, 19 Dec 2026."""
     res = snap["resources"]
     svc = next((s for s in res.get("services", [])
                 if (s["namespace"], s["name"]) == (ref.get("namespace"), ref.get("name"))), None)
@@ -639,13 +643,27 @@ def _service_outside(snap, ref):
     where = f"Service {svc['namespace']}/{svc['name']}"
     if svc["type"] == "ExternalName":
         return f"{where} of type ExternalName pointing at {svc.get('externalName') or '?'}"
-    if svc.get("selector", True) or "pods" in snap.get("unreadable", {}):
-        return None       # a selector means pods in the cluster; older snapshots do not record it
-    pod_ips = {ip for p in res.get("pods", []) for ip in p.get("podIPs") or []}
+    if "pods" in snap.get("unreadable", {}):
+        return None
+    pods = [p for p in res.get("pods", []) if p.get("phase") not in ("Succeeded", "Failed")]
+    selector = svc.get("selector")
+    selector = selector if isinstance(selector, dict) else {}     # older snapshots only kept whether there was one
+    local = [p for p in pods if p["namespace"] == svc["namespace"]]
+    trusted = [p for p in local if all((p.get("labels") or {}).get(k) == v for k, v in selector.items())]
     addresses = {a for e in res.get("endpointslices", []) if (e["namespace"], e["service"]) ==
                  (svc["namespace"], svc["name"]) for a in e["addresses"]}
-    outside = sorted(addresses - pod_ips)
-    return f"{where} has no pod selector and sends to {', '.join(outside)}" if outside else None
+    outside = sorted(addresses - {ip for p in trusted for ip in p.get("podIPs") or []})
+    if not outside:
+        return None
+    owners = {ip: f"{p['namespace']}/{p['name']}" for p in pods for ip in p.get("podIPs") or []}
+    targets = ", ".join(f"{a} (pod {owners[a]})" if a in owners else a for a in outside)
+    if not selector:
+        note = "has no pod selector"
+    elif not trusted:
+        note = "has a selector that matches no pod"
+    else:
+        note = "has a selector and an extra EndpointSlice"
+    return f"{where} {note} and sends to {targets}"
 
 
 def _takeover_holders(snap, namespace, include_system):
@@ -727,8 +745,9 @@ def check_admission(snap, include_system):
         out.append(finding("ADM-01", "critical", "Mutating webhooks that send pods or secrets outside the cluster",
                            "The API server sends every matching object, including secret values, pod specs and "
                            "token reviews, to this address and applies the changes it returns. Whoever controls the "
-                           "address can read credentials and change what runs in the cluster. A Service of type "
-                           "ExternalName or without a pod selector counts as outside.",
+                           "address can read credentials and change what runs in the cluster. A Service counts as "
+                           "outside when it is of type ExternalName or has a ready endpoint that is not a matching "
+                           "pod in its own namespace.",
                            "Run the webhook as pods in the cluster behind a Service with a selector, or narrow its "
                            "rules so it does not receive secrets, pods, ConfigMaps, service accounts, token or "
                            "access reviews or certificate requests.", external["mutating"]))
@@ -736,7 +755,8 @@ def check_admission(snap, include_system):
         out.append(finding("ADM-02", "high", "Validating webhooks that send pods or secrets outside the cluster",
                            "The API server sends every matching object, including secret values and token reviews, "
                            "to this address. Whoever controls it can read them and block or allow changes. A Service "
-                           "of type ExternalName or without a pod selector counts as outside.",
+                           "counts as outside when it is of type ExternalName or has a ready endpoint that is not a "
+                           "matching pod in its own namespace.",
                            "Run the webhook as pods in the cluster behind a Service with a selector, or narrow its "
                            "rules so it does not receive secrets, pods, ConfigMaps, service accounts, token or "
                            "access reviews or certificate requests.", external["validating"]))

@@ -85,7 +85,7 @@ reports: k8s-audit-out/report.html (open in a browser), report.md and report.jso
 | NET-02 | Info | Services reachable from outside the cluster | - |
 | NET-03 | Low | Ingresses without TLS | - |
 | NS-01 | Medium | Namespaces where risky pod settings are not blocked (Pod Security Standards) | 5.2.1 |
-| ADM-01 | Critical | Mutating webhooks that send pods, secrets, token or access reviews or certificate requests outside the cluster (URL, ExternalName Service, or Service without a selector pointing at addresses that are not pods) | - |
+| ADM-01 | Critical | Mutating webhooks that send pods, secrets, token or access reviews or certificate requests outside the cluster (URL, ExternalName Service, or a Service with a ready endpoint that is not a matching pod in its own namespace) | - |
 | ADM-02 | High | Validating webhooks that send the same outside the cluster | - |
 | ADM-03 | High | Webhooks and API extensions with weak TLS checks (no caBundle on a URL webhook, `insecureSkipTLSVerify`) | - |
 | ADM-04 | Medium | Validating webhooks that let requests through when they fail (`failurePolicy: Ignore`) | - |

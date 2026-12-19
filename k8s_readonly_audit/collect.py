@@ -136,7 +136,10 @@ def clean_endpointslice(item):
     meta = item.get("metadata") or {}
     return {"name": meta.get("name", ""), "namespace": meta.get("namespace", ""),
             "service": (meta.get("labels") or {}).get("kubernetes.io/service-name", ""),
-            "addresses": sorted({a for e in item.get("endpoints") or [] for a in e.get("addresses") or []})}
+            # Only ready endpoints receive traffic; ready unset counts as ready.
+            "addresses": sorted({a for e in item.get("endpoints") or []
+                                 if (e.get("conditions") or {}).get("ready") is not False
+                                 for a in e.get("addresses") or []})}
 
 
 def clean_configmap(item):
@@ -177,7 +180,7 @@ def clean_service(item):
     spec = item.get("spec", {})
     out = _meta(item)
     out.update({"type": spec.get("type", "ClusterIP"), "externalIPs": spec.get("externalIPs") or [],
-                "selector": bool(spec.get("selector")), "externalName": spec.get("externalName", ""),
+                "selector": dict(spec.get("selector") or {}), "externalName": spec.get("externalName", ""),
                 "ports": [{"port": p.get("port"), "nodePort": p.get("nodePort"), "protocol": p.get("protocol", "TCP")}
                           for p in spec.get("ports") or []],
                 "loadBalancer": [i.get("ip") or i.get("hostname") for i in
