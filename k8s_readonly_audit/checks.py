@@ -17,6 +17,8 @@ SENSITIVE_HOST_DIRS = ("/etc", "/root", "/proc", "/sys", "/dev", "/home", "/boot
                        # kubelet, runtime and distribution state: credentials, certificates, join tokens
                        "/var/lib/kubelet", "/var/lib/docker", "/var/lib/containerd", "/var/lib/etcd",
                        "/var/lib/rancher", "/var/lib/k0s", "/var/lib/cni", "/var/snap/microk8s",
+                       # crontabs and at jobs: writing one runs code as root on the node
+                       "/var/spool/cron", "/var/spool/at",
                        "/run/docker", "/run/containerd", "/run/crio", "/run/podman", "/run/cri-dockerd", "/run/k3s")
 # Per-volume folders of the k3s local-path provisioner: each pod only sees its own volume there.
 ORDINARY_HOST_DIRS = ("/var/lib/rancher/k3s/storage",)
@@ -100,35 +102,39 @@ IMPERSONATE_RESOURCES = ("users", "groups", "serviceaccounts", "uids", "userextr
                          "userextras/remote-client-ip", "userextras/reason")
 
 
+def _resource_matches(pattern, resource):
+    """RBAC matching: "*" is every resource, "*/exec" is the exec subresource of every resource."""
+    if pattern in ("*", resource):
+        return True
+    return pattern.startswith("*/") and "/" in resource and resource.split("/", 1)[1] == pattern[2:]
+
+
 def _grants(rule, verbs, resources):
     verb_ok = "*" in rule["verbs"] or any(v in rule["verbs"] for v in verbs)
-    res = rule["resources"]
-    res_ok = "*" in res or any(r in res for r in resources)
+    res_ok = any(_resource_matches(p, r) for p in rule["resources"] for r in resources)
     return verb_ok and res_ok
 
 
-# What the built-in public roles legitimately hold: reads of non-sensitive resources and the self-review checks.
-PUBLIC_READ_VERBS = {"get", "list", "watch"}
+# What the built-in public roles hold, and nothing more: the self-review checks and the discovery, health and
+# service-account-issuer paths. A role named like a built-in passes only if all its rules fit (reports, 19 Dec 2026).
 SELF_REVIEW_RESOURCES = {"selfsubjectaccessreviews", "selfsubjectrulesreviews", "selfsubjectreviews"}
-SENSITIVE_READ_RESOURCES = ("secrets", "nodes/proxy", "pods/exec", "pods/attach", "pods/portforward",
-                            "serviceaccounts/token")
+SELF_REVIEW_GROUPS = {"authorization.k8s.io", "authentication.k8s.io"}
+PUBLIC_URLS = {"/api", "/api/*", "/apis", "/apis/*", "/version", "/healthz", "/livez", "/readyz", "/openapi",
+               "/openapi/*", "/.well-known/openid-configuration", "/openid/v1/jwks"}
 
 
 def _is_harmless_public_role(role):
-    """True when a role only reads non-sensitive things, as the built-in discovery roles do."""
+    """True when a role holds only what the built-in discovery roles hold."""
     if role is None:
         return True       # dangling reference: it grants nothing
     for rule in role["rules"]:
-        verbs, resources = set(rule.get("verbs") or []), set(rule.get("resources") or [])
-        if "*" in verbs or "*" in resources:
+        verbs = set(rule.get("verbs") or [])
+        resources, urls = set(rule.get("resources") or []), set(rule.get("nonResourceURLs") or [])
+        if resources and not (verbs <= {"create"} and resources <= SELF_REVIEW_RESOURCES
+                              and set(rule.get("apiGroups") or []) <= SELF_REVIEW_GROUPS):
             return False
-        if resources & set(SENSITIVE_READ_RESOURCES):
+        if urls and not (verbs <= {"get"} and {u.rstrip("/") or "/" for u in urls} <= PUBLIC_URLS):
             return False
-        if verbs <= PUBLIC_READ_VERBS:
-            continue
-        if verbs <= {"create"} and resources and resources <= SELF_REVIEW_RESOURCES:
-            continue
-        return False
     return True
 
 

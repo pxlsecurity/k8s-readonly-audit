@@ -616,3 +616,70 @@ class AdmissionWiring(unittest.TestCase):
         self.assertEqual(hooks["webhooks"][0]["clientConfig"],
                          {"url": "https://h.example:8443/x", "service": None, "caBundle": True})
         self.assertEqual(hooks["webhooks"][0]["failurePolicy"], "Fail")
+
+
+class CronFolders(unittest.TestCase):
+    """Crontab folders were POD-06 (reported by musehunt15, 19 Dec 2026)."""
+
+    def test_cron_folders(self):
+        for path in ("/var/spool/cron", "/var/spool/cron/crontabs", "/var/spool/at"):
+            self.assertEqual(list(NodeFolders.run_pods(self, host_paths=[path])), ["POD-02"], path)
+        # /var/spool contains the crontabs, so it is critical too, like /var and /.
+        self.assertEqual(list(NodeFolders.run_pods(self, host_paths=["/var/spool"])), ["POD-02"])
+        for path in ("/opt/data", "/var/spool/mail", "/var/spool/cups"):
+            self.assertEqual(list(NodeFolders.run_pods(self, host_paths=[path])), ["POD-06"], path)
+
+
+class WildcardSubresources(unittest.TestCase):
+    """"*/proxy" and similar slipped through the public-role exemption (reported by musehunt15, 19 Dec 2026)."""
+
+    def run_rbac(self, role_name, rules, group):
+        from k8s_readonly_audit import checks
+        snap = {"resources": {"clusterroles": [{"name": role_name, "rules": rules}], "roles": [], "rolebindings": [],
+                              "clusterrolebindings": [{"name": "b", "roleRef": {"kind": "ClusterRole",
+                                                                                 "name": role_name},
+                                                       "subjects": [{"kind": "Group", "name": group}]}]}}
+        return {f["id"]: f for f in checks.check_rbac(snap, False)}
+
+    def rule(self, resources, verbs=("get",), groups=("*",)):
+        return {"apiGroups": list(groups), "verbs": list(verbs), "resources": list(resources), "resourceNames": [],
+                "nonResourceURLs": []}
+
+    def test_wildcard_subresources_for_anonymous(self):
+        for resource in ("*/proxy", "*/exec", "*/attach", "*/portforward", "*/log"):
+            out = self.run_rbac("system:discovery", [self.rule([resource])], "system:unauthenticated")
+            self.assertIn("RBAC-01", out, resource)
+            self.assertEqual(out["RBAC-01"]["severity"], "critical")
+
+    def test_wildcard_proxy_for_everyone(self):
+        out = self.run_rbac("system:basic-user", [self.rule(["*/proxy"])], "system:authenticated")
+        self.assertIn("RBAC-02", out)
+        self.assertIn("RBAC-05", out)
+
+    def test_any_url_for_anonymous(self):
+        for url in ("/*", "*", "/metrics", "/logs/*"):
+            rule = {"apiGroups": [], "verbs": ["get"], "resources": [], "resourceNames": [], "nonResourceURLs": [url]}
+            self.assertIn("RBAC-01", self.run_rbac("system:public-info-viewer", [rule], "system:unauthenticated"), url)
+
+    def test_wildcard_subresources_count_as_takeover(self):
+        for resource in ("*/exec", "*/attach", "*/proxy"):
+            verbs = ("create",) if resource != "*/proxy" else ("get",)
+            out = self.run_rbac("ops", [self.rule([resource], verbs)], "devs")
+            self.assertEqual(list(out), ["RBAC-05"], resource)
+
+    def test_real_builtins_stay_exempt(self):
+        def urls(*paths):
+            return {"apiGroups": [], "verbs": ["get"], "resources": [], "resourceNames": [], "nonResourceURLs": list(paths)}
+        builtins = {
+            "system:discovery": [urls("/api", "/api/*", "/apis", "/apis/*", "/healthz", "/livez", "/openapi",
+                                      "/openapi/*", "/readyz", "/version", "/version/")],
+            "system:public-info-viewer": [urls("/healthz", "/livez", "/readyz", "/version", "/version/")],
+            "system:service-account-issuer-discovery": [urls("/.well-known/openid-configuration",
+                                                             "/.well-known/openid-configuration/",
+                                                             "/openid/v1/jwks", "/openid/v1/jwks/")],
+            "system:basic-user": [self.rule(["selfsubjectreviews"], ("create",), ("authentication.k8s.io",)),
+                                  self.rule(["selfsubjectaccessreviews", "selfsubjectrulesreviews"], ("create",),
+                                            ("authorization.k8s.io",))]}
+        for name, rules in builtins.items():
+            for group in ("system:unauthenticated", "system:authenticated"):
+                self.assertEqual(self.run_rbac(name, rules, group), {}, (name, group))
