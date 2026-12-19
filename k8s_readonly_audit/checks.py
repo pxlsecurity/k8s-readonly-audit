@@ -85,24 +85,31 @@ def check_rbac(snap, include_system):
         where = "the whole cluster" if binding["scope"] == "cluster" else f"namespace {binding['scope']}"
         for subject in binding["subjects"]:
             label = f"{_subject(subject)} -> {ref['kind']} {ref['name']} in {where} (binding {binding['name']})"
+            # Only the built-in ClusterRole is exempt below; a namespaced Role that happens to be named
+            # cluster-admin is checked like any other role.
+            builtin_admin = ref["kind"] == "ClusterRole" and ref["name"] == "cluster-admin"
             system = _is_system_subject(subject)
             if subject["name"] in ("system:anonymous", "system:unauthenticated") and ref["name"] not in DEFAULT_PUBLIC_ROLES:
                 anonymous.append(label)
                 continue
             if subject["name"] in ("system:authenticated", "system:serviceaccounts") and ref["name"] not in DEFAULT_PUBLIC_ROLES:
                 everyone.append(label)
-            if ref["name"] == "cluster-admin" and binding["scope"] == "cluster" and (include_system or not system) \
+            # cluster-admin is reported here only. A RoleBinding to it gives every right in that namespace, and the
+            # RBAC-04/05/06 legs below skip cluster-admin, so it must not be limited to cluster scope (report,
+            # 19 Dec 2026).
+            if builtin_admin and (include_system or not system) \
                     and subject["name"] != "system:masters":
-                admins.append(label)
+                admins.append(label if binding["scope"] == "cluster"
+                              else f"{label}: full administrator rights in this namespace")
             if subject["kind"] == "ServiceAccount" and subject["name"] == "default" and (include_system or not system):
                 default_sa.append(label)
             if role is None or (system and not include_system) or ref["name"].startswith("system:") and not include_system:
                 continue
             for rule in role["rules"]:
-                if "*" in rule["verbs"] and "*" in rule["resources"] and ref["name"] != "cluster-admin":
+                if "*" in rule["verbs"] and "*" in rule["resources"] and not builtin_admin:
                     wildcard.append(label)
                 if _grants(rule, ("get", "list", "watch"), ("secrets",)) and not rule["resourceNames"] \
-                        and ref["name"] != "cluster-admin":
+                        and not builtin_admin:
                     secret_readers.append(label)
                 # "*" in verbs includes escalate, bind and impersonate (report, 19 Dec 2026). Scoped to the resources
                 # those verbs act on, so a stray verb on an unrelated resource is not flagged.
@@ -110,7 +117,7 @@ def check_rbac(snap, include_system):
                         _grants(rule, ("impersonate",), IMPERSONATE_RESOURCES) or \
                         _grants(rule, ("create",), ("serviceaccounts/token", "pods/exec", "pods/attach")) or \
                         _grants(rule, ("get", "create"), ("nodes/proxy",)):
-                    if ref["name"] not in ("cluster-admin", "admin", "edit"):
+                    if not builtin_admin and ref["name"] not in ("admin", "edit"):
                         escalators.append(label)
     if anonymous:
         out.append(finding("RBAC-01", "critical", "Permissions granted to callers who have not signed in",
@@ -123,9 +130,10 @@ def check_rbac(snap, include_system):
                            "workloads that were compromised.",
                            "Bind the role to the specific users, groups or service accounts that need it.", everyone))
     if admins:
-        out.append(finding("RBAC-03", "high", "Accounts with full cluster administrator rights",
-                           "cluster-admin can read every secret and run anything on every node. Each extra holder is "
-                           "one more way to lose the cluster.",
+        out.append(finding("RBAC-03", "high", "Accounts with full administrator rights (cluster-admin)",
+                           "Bound for the whole cluster, cluster-admin can read every secret and run anything on every "
+                           "node. Bound in a namespace, it can do anything in that namespace, including reading its "
+                           "secrets and changing who has access there. Each extra holder is one more way in.",
                            "Keep cluster-admin for a small break-glass group. Give people and automation a role that "
                            "matches their task, limited to their namespaces.", admins))
     if wildcard:

@@ -300,3 +300,52 @@ class WildcardVerbs(unittest.TestCase):
     def test_unrelated_grants_stay_quiet(self):
         self.assertEqual(self.ids(["get", "list"], ["pods"]), [])
         self.assertEqual(self.ids(["*"], ["configmaps"]), [])
+
+
+class NamespaceClusterAdmin(unittest.TestCase):
+    """A RoleBinding to cluster-admin was silent (reported by musehunt15, 19 Dec 2026)."""
+
+    ADMIN_RULE = {"apiGroups": ["*"], "verbs": ["*"], "resources": ["*"], "resourceNames": [], "nonResourceURLs": []}
+    VIEW_RULE = {"apiGroups": [""], "verbs": ["get", "list", "watch"], "resources": ["pods", "configmaps"],
+                 "resourceNames": [], "nonResourceURLs": []}
+
+    def run_rbac(self, rolebindings=(), clusterrolebindings=(), roles=()):
+        from k8s_readonly_audit import checks
+        snap = {"resources": {
+            "clusterroles": [{"name": "cluster-admin", "rules": [self.ADMIN_RULE]},
+                             {"name": "view", "rules": [self.VIEW_RULE]}],
+            "roles": list(roles),
+            "rolebindings": list(rolebindings),
+            "clusterrolebindings": list(clusterrolebindings)}}
+        return checks.check_rbac(snap, False)
+
+    def rb(self, subject, role="cluster-admin", kind="ClusterRole"):
+        return {"name": "x", "namespace": "payments", "roleRef": {"kind": kind, "name": role}, "subjects": [subject]}
+
+    def test_rolebinding_to_cluster_admin_for_user(self):
+        out = self.run_rbac(rolebindings=[self.rb({"kind": "User", "name": "alice"})])
+        self.assertEqual([f["id"] for f in out], ["RBAC-03"])
+        self.assertEqual(out[0]["items"], ["User alice -> ClusterRole cluster-admin in namespace payments (binding x): "
+                                           "full administrator rights in this namespace"])
+
+    def test_rolebinding_to_cluster_admin_for_service_account(self):
+        out = self.run_rbac(rolebindings=[self.rb({"kind": "ServiceAccount", "name": "ci", "namespace": "payments"})])
+        self.assertEqual([f["id"] for f in out], ["RBAC-03"])
+        self.assertIn("ServiceAccount payments/ci", out[0]["items"][0])
+        self.assertIn("namespace payments", out[0]["items"][0])
+
+    def test_clusterrolebinding_to_cluster_admin_unchanged(self):
+        out = self.run_rbac(clusterrolebindings=[{"name": "ops", "roleRef": {"kind": "ClusterRole",
+                                                                             "name": "cluster-admin"},
+                                                  "subjects": [{"kind": "User", "name": "alice"}]}])
+        self.assertEqual([f["id"] for f in out], ["RBAC-03"])
+        self.assertEqual(out[0]["items"], ["User alice -> ClusterRole cluster-admin in the whole cluster (binding ops)"])
+
+    def test_rolebinding_to_view_is_quiet(self):
+        self.assertEqual(self.run_rbac(rolebindings=[self.rb({"kind": "User", "name": "alice"}, role="view")]), [])
+
+    def test_namespaced_role_named_cluster_admin_is_checked(self):
+        role = {"name": "cluster-admin", "namespace": "payments", "rules": [self.ADMIN_RULE]}
+        out = self.run_rbac(roles=[role], rolebindings=[self.rb({"kind": "User", "name": "alice"}, kind="Role")])
+        self.assertIn("RBAC-04", [f["id"] for f in out])
+        self.assertNotIn("RBAC-03", [f["id"] for f in out])

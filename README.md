@@ -62,7 +62,7 @@ reports: k8s-audit-out/report.html (open in a browser), report.md and report.jso
 |---|---|---|---|
 | RBAC-01 | Critical | Permissions granted to callers who have not signed in | - |
 | RBAC-02 | High | Permissions granted to every signed-in account or every service account | - |
-| RBAC-03 | High | Accounts with full cluster administrator rights | 5.1.1 |
+| RBAC-03 | High | Accounts with full administrator rights (cluster-admin) | 5.1.1 |
 | RBAC-04 | High | Roles that allow every action on every resource | 5.1.3 |
 | RBAC-05 | High | Permissions that allow taking over other accounts (escalate, bind, impersonate, token creation, exec, node proxy) | 5.1.8, 5.1.10, 5.1.13 |
 | RBAC-06 | Medium | Accounts that can read all secrets in their scope | 5.1.2 |
