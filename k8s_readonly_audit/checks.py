@@ -364,35 +364,43 @@ def _selector_matches(selector, labels):
     return True
 
 
+def _bindable_volumes(template, pvs, namespace, bound_pattern=None, skip_claims=()):
+    """Sensitive host-backed PersistentVolumes a claim template can bind (available, same class, selector or
+    volumeName match), or has bound under a claim name matching bound_pattern. Yields (pv, state)."""
+    for pv in pvs.values():
+        source = pv["source"]
+        if source["kind"] not in ("hostPath", "local") or not is_sensitive_host_path(source["path"]):
+            continue
+        claim = pv.get("claimRef") or {}
+        bound_here = bool(bound_pattern) and claim.get("namespace") == namespace \
+            and bool(bound_pattern.match(claim.get("name") or ""))
+        if bound_here and claim["name"] in skip_claims:
+            continue          # reported through the running pod
+        available = pv.get("phase") == "Available" or (not pv.get("phase") and not claim.get("name"))
+        if not bound_here:
+            wanted, have = template.get("storageClassName"), pv.get("storageClassName") or ""
+            if not available or not (wanted == have or (wanted is None and have == "")):
+                continue
+            if template.get("volumeName") and template["volumeName"] != pv["name"]:
+                continue
+            if template.get("selector") and not _selector_matches(template["selector"], pv.get("labels") or {}):
+                continue
+        yield pv, (f"bound to claim {claim['name']}" if bound_here else "available")
+
+
 def _claim_template_volumes(sts, pvs, running_claims):
     """Sensitive host-backed volumes a StatefulSet's claim templates can bind or have bound (report, 19 Dec 2026)."""
     out = []
     for template in sts.get("claimTemplates") or []:
         pattern = re.compile(rf"^{re.escape(template['name'])}-{re.escape(sts['name'])}-\d+$")
-        for pv in pvs.values():
-            source = pv["source"]
-            if source["kind"] not in ("hostPath", "local") or not is_sensitive_host_path(source["path"]):
-                continue
-            claim = pv.get("claimRef") or {}
-            bound_here = claim.get("namespace") == sts["namespace"] and bool(pattern.match(claim.get("name") or ""))
-            if bound_here and claim["name"] in running_claims:
-                continue      # reported through the running pod
-            available = pv.get("phase") == "Available" or (not pv.get("phase") and not claim.get("name"))
-            if not bound_here:
-                wanted, have = template.get("storageClassName"), pv.get("storageClassName") or ""
-                if not available or not (wanted == have or (wanted is None and have == "")):
-                    continue
-                if template.get("volumeName") and template["volumeName"] != pv["name"]:
-                    continue
-                if template.get("selector") and not _selector_matches(template["selector"], pv.get("labels") or {}):
-                    continue
-            state = f"bound to claim {claim['name']}" if bound_here else "available"
+        for pv, state in _bindable_volumes(template, pvs, sts["namespace"], pattern, running_claims):
             out.append(f"{sts['namespace']}/StatefulSet/{sts['name']} (claim template {template['name']}): "
-                       f"{source['path']} through PersistentVolume {pv['name']} ({source['kind']}, {state})")
+                       f"{pv['source']['path']} through PersistentVolume {pv['name']} ({pv['source']['kind']}, "
+                       f"{state})")
     return out
 
 
-def _review_pod(pod, name, buckets, volumes):
+def _review_pod(pod, name, buckets, volumes, template=False):
     if pod["hostNetwork"]:
         buckets["host-ns"].append(f"{name}: hostNetwork")
     if pod["hostPID"]:
@@ -416,6 +424,21 @@ def _review_pod(pod, name, buckets, volumes):
             buckets["hostpath-sensitive"].append(
                 f"{name}: {pv['source']['path']} through PersistentVolumeClaim {claim['claimName']} -> "
                 f"PersistentVolume {pv['name']} ({pv['source']['kind']})" + (" (read-only)" if ro else ""))
+    # Generic ephemeral volumes (report, 19 Dec 2026): a running pod's claim is <pod>-<volume>; a template can bind
+    # any available volume its claim template matches.
+    for volume in pod.get("ephemeral", []):
+        if template:
+            for pv, state in _bindable_volumes(volume, volumes[1], pod["namespace"]):
+                buckets["hostpath-sensitive"].append(
+                    f"{name}: {pv['source']['path']} through ephemeral volume {volume['name']} -> "
+                    f"PersistentVolume {pv['name']} ({pv['source']['kind']}, {state})")
+            continue
+        claim_name = f"{pod['name']}-{volume['name']}"
+        pv = _claimed_volume(volumes, pod["namespace"], claim_name)
+        if pv and pv["source"]["kind"] in ("hostPath", "local") and is_sensitive_host_path(pv["source"]["path"]):
+            buckets["hostpath-sensitive"].append(
+                f"{name}: {pv['source']['path']} through ephemeral volume {volume['name']} (claim {claim_name}) -> "
+                f"PersistentVolume {pv['name']} ({pv['source']['kind']})")
     if pod["serviceAccount"] == "default" and pod["automount"] is not False:
         buckets["default-token"].append(name)
     for container in pod["containers"] + pod["initContainers"]:
@@ -479,7 +502,7 @@ def check_pods(snap, include_system):
         top_label = f"{top[1]}/{top[0]}/{top[2]}"
         label = f"{key[1]}/{key[0]}/{key[2]} ({_template_note(objects, key, obj, top in running)})"
         found = defaultdict(list)
-        _review_pod(obj["template"], top_label, found, volumes)
+        _review_pod(obj["template"], top_label, found, volumes, template=True)
         add(found, lambda item: label + item[len(top_label):])
         if key[0] == "StatefulSet":
             claims = {c["claimName"] for p in running.get(key, []) for c in p.get("claims", [])}
@@ -675,6 +698,9 @@ def _service_outside(snap, ref):
     where = f"Service {svc['namespace']}/{svc['name']}"
     if svc["type"] == "ExternalName":
         return f"{where} of type ExternalName pointing at {svc.get('externalName') or '?'}"
+    if svc.get("emptySelector"):
+        # An empty selector matches every pod in the namespace (report, 19 Dec 2026).
+        return f"{where}: selector {{}} makes every pod in namespace {svc['namespace']} an endpoint"
     if "pods" in snap.get("unreadable", {}):
         return None
     pods = [p for p in res.get("pods", []) if p.get("phase") not in ("Succeeded", "Failed")]

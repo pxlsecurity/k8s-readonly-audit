@@ -79,6 +79,10 @@ def clean_pod(item):
         "claims": [{"name": v.get("name"), "claimName": v["persistentVolumeClaim"].get("claimName", ""),
                     "readOnly": bool(v["persistentVolumeClaim"].get("readOnly"))}
                    for v in spec.get("volumes") or [] if v.get("persistentVolumeClaim")],
+        # Generic ephemeral volumes: the pod's controller creates a claim named <pod>-<volume> from this template.
+        "ephemeral": [dict(_claim_template((v["ephemeral"] or {}).get("volumeClaimTemplate") or {}),
+                           name=v.get("name", ""))
+                      for v in spec.get("volumes") or [] if v.get("ephemeral")],
         "containers": [_container(c) for c in spec.get("containers") or []],
         "initContainers": [_container(c) for c in spec.get("initContainers") or []],
     })
@@ -185,7 +189,10 @@ def clean_service(item):
     spec = item.get("spec", {})
     out = _meta(item)
     out.update({"type": spec.get("type", "ClusterIP"), "externalIPs": spec.get("externalIPs") or [],
-                "selector": dict(spec.get("selector") or {}), "externalName": spec.get("externalName", ""),
+                # None: no selector. An empty selector is kept apart: it matches every pod in the namespace.
+                "selector": dict(spec["selector"]) if spec.get("selector") else None,
+                "emptySelector": spec.get("selector") == {},
+                "externalName": spec.get("externalName", ""),
                 "ports": [{"port": p.get("port"), "nodePort": p.get("nodePort"), "protocol": p.get("protocol", "TCP")}
                           for p in spec.get("ports") or []],
                 "loadBalancer": [i.get("ip") or i.get("hostname") for i in

@@ -1327,3 +1327,96 @@ class KubeconfigPreflight(unittest.TestCase):
             Kubectl.check(["config", "view", "--raw"])
         with self.assertRaises(Refused):
             Kubectl.check(["config", "view", "--flatten"])
+
+
+class EmptyServiceSelector(unittest.TestCase):
+    """selector {} was treated like no selector (reported by musehunt15, 19 Dec 2026)."""
+
+    def snapshot(self, kind, selector, pods, slices):
+        if kind == "apiservice":
+            items = {"apiservices.apiregistration.k8s.io": [{"metadata": meta("v1.x.example"), "spec": {
+                "service": {"namespace": "policy", "name": "gate"}, "caBundle": "Q0E="}}]}
+        else:
+            items = _webhook_config(kind, SECRETS_AND_PODS, service={"namespace": "policy", "name": "gate"})
+        spec = {"type": "ClusterIP"}
+        if selector is not None:
+            spec["selector"] = selector
+        items["services"] = [{"metadata": meta("gate", "policy"), "spec": spec}]
+        items["endpointslices.discovery.k8s.io"] = [{"metadata": meta("gate-1", "policy", labels={
+            "kubernetes.io/service-name": "gate"}), "endpoints": [{"addresses": slices}]}]
+        items["pods"] = []
+        for name, ip, labels in pods:
+            running = pod(name, "policy", [{"name": "c", "image": "x@sha256:1"}])
+            running["metadata"]["labels"] = labels
+            running["status"]["podIP"] = ip
+            items["pods"].append(running)
+        return {k: v for k, v in _run(_snapshot(items)).items() if k.startswith("ADM-")}
+
+    GATE = ("gate-1", "10.42.0.7", {"app": "gate"})
+    DEBUG = ("debug", "10.42.0.8", {"app": "debug"})
+
+    def test_empty_selector_is_flagged(self):
+        for kind, check in (("mutating", "ADM-01"), ("validating", "ADM-02"), ("apiservice", "ADM-07")):
+            out = self.snapshot(kind, {}, [self.GATE, self.DEBUG], ["10.42.0.7", "10.42.0.8"])
+            self.assertEqual(list(out), [check], kind)
+            self.assertIn("selector {} makes every pod in namespace policy an endpoint", out[check]["items"][0])
+        self.assertIn("ADM-01", self.snapshot("mutating", {}, [self.GATE], ["10.42.0.7"]))
+
+    def test_other_selectors_stay_clean(self):
+        self.assertEqual(self.snapshot("mutating", None, [self.GATE], ["10.42.0.7"]), {})
+        self.assertEqual(self.snapshot("mutating", {"app": "gate"}, [self.GATE], ["10.42.0.7"]), {})
+
+
+class EphemeralVolumes(unittest.TestCase):
+    """Generic ephemeral volumes were dropped (reported by musehunt15, 19 Dec 2026)."""
+
+    def ephemeral(self, selector=None, storage_class=""):
+        spec = {"accessModes": ["ReadWriteOnce"], "storageClassName": storage_class,
+                "resources": {"requests": {"storage": "1Gi"}}}
+        if selector:
+            spec["selector"] = selector
+        return _pod_spec(volumes=[{"name": "scratch", "ephemeral": {"volumeClaimTemplate": {"spec": spec}}}])
+
+    def pv(self, path, kind="hostPath", phase="Available", claim=None, labels=None):
+        spec = {kind: {"path": path} if kind != "csi" else {"driver": "x"}, "storageClassName": ""}
+        if claim:
+            spec["claimRef"] = {"namespace": "shop", "name": claim}
+        return {"metadata": meta("pv-1", labels=labels or {"disk": "node"}), "spec": spec, "status": {"phase": phase}}
+
+    def pods(self, items):
+        from k8s_readonly_audit import checks
+        return {f["id"]: f["items"] for f in checks.check_pods(_snapshot(items), False)}
+
+    def test_running_pod(self):
+        spec = self.ephemeral()
+        running = pod("web-1", "shop", spec["containers"], **{k: v for k, v in spec.items() if k != "containers"})
+        items = {"pods": [running], "persistentvolumeclaims": [{"metadata": meta("web-1-scratch", "shop"),
+                                                                "spec": {"volumeName": "pv-1"}}],
+                 "persistentvolumes": [self.pv("/etc", phase="Bound", claim="web-1-scratch")]}
+        self.assertEqual(self.pods(items)["POD-02"], [
+            "shop/Pod/web-1: /etc through ephemeral volume scratch (claim web-1-scratch) -> PersistentVolume pv-1 "
+            "(hostPath)"])
+
+    def test_workload_templates(self):
+        spec = self.ephemeral(selector={"matchLabels": {"disk": "node"}})
+        deployment = {"deployments.apps": [{"metadata": meta("web", "shop"), "spec": {"replicas": 0,
+                                                                                       "template": {"spec": spec}}}],
+                      "persistentvolumes": [self.pv("/etc")]}
+        self.assertEqual(self.pods(deployment)["POD-02"], [
+            "shop/Deployment/web (no running pod): /etc through ephemeral volume scratch -> PersistentVolume pv-1 "
+            "(hostPath, available)"])
+        cron = {"cronjobs.batch": [{"metadata": meta("job", "shop"), "spec": {
+                    "schedule": "@daily", "jobTemplate": {"spec": {"template": {"spec": self.ephemeral()}}}}}],
+                "persistentvolumes": [self.pv("/etc", kind="local")]}
+        self.assertIn("POD-02", self.pods(cron))
+
+    def test_ordinary_volumes_stay_clean(self):
+        spec = self.ephemeral()
+        for pv in (self.pv("/srv/data"), self.pv("", kind="csi")):
+            items = {"deployments.apps": [{"metadata": meta("web", "shop"), "spec": {"template": {"spec": spec}}}],
+                     "persistentvolumes": [pv]}
+            self.assertEqual(self.pods(items), {})
+        other_class = self.ephemeral(storage_class="gp3")
+        items = {"deployments.apps": [{"metadata": meta("web", "shop"), "spec": {"template": {"spec": other_class}}}],
+                 "persistentvolumes": [self.pv("/etc")]}
+        self.assertEqual(self.pods(items), {})
