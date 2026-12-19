@@ -121,6 +121,10 @@ with open(os.path.join(here, "calls.log"), "a") as h:
 assert args[:2] == ["--context", "test"], args
 args = args[2:]
 data = json.load(open(os.path.join(here, "fixture.json")))
+if args[:2] == ["config", "view"]:
+    print(json.dumps({"contexts": [{"name": "test", "context": {"cluster": "c", "user": "u"}}],
+                      "clusters": [{"name": "c", "cluster": {"server": "https://k"}}],
+                      "users": [{"name": "u", "user": {"token": "REDACTED"}}]})); sys.exit(0)
 if args[0] == "version":
     print(json.dumps({"serverVersion": {"gitVersion": "v1.30.4"}})); sys.exit(0)
 if args[:2] == ["auth", "can-i"]:
@@ -164,7 +168,8 @@ class EndToEnd(unittest.TestCase):
         self.assertTrue(calls)
         for call in calls:
             verb = call.split()[2]
-            self.assertIn(verb, ("get", "version", "auth", "logs"), call)
+            self.assertIn(verb, ("get", "version", "auth", "logs", "config"), call)
+        self.assertEqual(calls[0], "--context test config view --minify -o json")
         self.assertIn("--context test get secrets -A", calls)
         self.assertFalse([c for c in calls if "secrets" in c and "-o" in c.split()])
 
@@ -1218,3 +1223,107 @@ class TerminatingEndpoints(unittest.TestCase):
         self.assertEqual(self.snapshot([self.endpoint("203.0.113.9", serving=False)]), {})
         self.assertEqual(self.snapshot([self.endpoint("203.0.113.9", terminating=False)]), {})
         self.assertEqual(self.snapshot([self.endpoint("10.42.0.7")], own_pod=True), {})
+
+
+CONFIG_KUBECTL = r'''#!/usr/bin/env python3
+# Resolves the kubeconfig like kubectl: `config view` only reads it, any command that talks to the cluster runs the
+# user's exec plugin first.
+import json, subprocess, sys
+args = [a for a in sys.argv[1:] if not a.startswith("--request-timeout")]
+path, ctx, rest, i = None, None, [], 0
+while i < len(args):
+    if args[i] in ("--kubeconfig", "--context"):
+        path, ctx = (args[i + 1], ctx) if args[i] == "--kubeconfig" else (path, args[i + 1])
+        i += 2
+    else:
+        rest.append(args[i])
+        i += 1
+cfg = json.load(open(path))
+ctx = ctx or cfg["current-context"]
+context = next(x for x in cfg["contexts"] if x["name"] == ctx)
+user = next(x for x in cfg["users"] if x["name"] == context["context"]["user"])
+cluster = next(x for x in cfg["clusters"] if x["name"] == context["context"]["cluster"])
+if rest[:2] == ["config", "view"]:
+    print(json.dumps({"contexts": [context], "clusters": [cluster], "users": [user]})); sys.exit(0)
+plugin = user["user"].get("exec")
+if plugin:
+    subprocess.run([plugin["command"]] + plugin.get("args", []))
+if rest[0] == "version":
+    print(json.dumps({"serverVersion": {"gitVersion": "v1.30.4"}})); sys.exit(0)
+if rest[:2] == ["get", "secrets"]:
+    print("NAMESPACE NAME TYPE DATA AGE"); sys.exit(0)
+if rest[:2] == ["auth", "can-i"]:
+    print("no"); sys.exit(1)
+if rest[0] == "get":
+    print(json.dumps({"items": []})); sys.exit(0)
+sys.exit(2)
+'''
+
+
+class KubeconfigPreflight(unittest.TestCase):
+    """A received kubeconfig could run code on the reviewer's machine (reported by musehunt15, 19 Dec 2026)."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.fake = os.path.join(self.dir, "kubectl")
+        with open(self.fake, "w") as handle:
+            handle.write(CONFIG_KUBECTL)
+        self.marker = os.path.join(self.dir, "plugin-ran")
+
+    def audit(self, user=None, cluster=None, context_extra=None, other_user=None, extra_args=()):
+        plugin = {"command": sys.executable, "args": ["-c", f"open({self.marker!r}, 'w').write('ran')"]}
+        users = [{"name": "auditor", "user": user if user is not None else {"token": "t0ken"}},
+                 {"name": "cloud", "user": other_user or {"exec": plugin}}]
+        config = {"current-context": "audit",
+                  "contexts": [{"name": "audit", "context": dict({"cluster": "c", "user": "auditor"},
+                                                                  **(context_extra or {}))},
+                               {"name": "other", "context": {"cluster": "c", "user": "cloud"}}],
+                  "clusters": [{"name": "c", "cluster": dict({"server": "https://k.example"}, **(cluster or {}))}],
+                  "users": users}
+        path = os.path.join(self.dir, "auditor.kubeconfig")
+        with open(path, "w") as handle:
+            json.dump(config, handle)
+        self.plugin = plugin
+        return cli.main(["audit", "--context", "audit", "--kubeconfig", path, "--kubectl",
+                         f"{sys.executable} {self.fake}", "--pause", "0", "-o", os.path.join(self.dir, "out"),
+                         *extra_args])
+
+    def exec_user(self):
+        return {"exec": {"command": sys.executable,
+                         "args": ["-c", f"open({self.marker!r}, 'w').write('ran')"]}}
+
+    def test_exec_plugin_is_refused_before_it_runs(self):
+        self.assertEqual(self.audit(user=self.exec_user()), 2)
+        self.assertFalse(os.path.exists(self.marker))
+        log = open(os.path.join(self.dir, "out", "commands.log")).read().splitlines()
+        self.assertEqual(len(log), 1)
+        self.assertIn("config view --minify -o json", log[0])
+
+    def test_token_kubeconfig_passes(self):
+        self.assertEqual(self.audit(), 0)
+        self.assertTrue(os.path.exists(os.path.join(self.dir, "out", "report.json")))
+
+    def test_other_risky_settings_are_refused(self):
+        for kwargs in ({"user": {"auth-provider": {"name": "oidc", "config": {}}}},
+                       {"cluster": {"proxy-url": "http://proxy.example:3128"}},
+                       {"user": {"token": "t", "as": "admin"}},
+                       {"user": {"token": "t", "as-groups": ["system:masters"]}},
+                       {"context_extra": {"as": "admin"}}):
+            self.assertEqual(self.audit(**kwargs), 2, kwargs)
+            self.assertFalse(os.path.exists(os.path.join(self.dir, "out", "report.json")), kwargs)
+
+    def test_opt_in_allows_credential_plugins_only(self):
+        self.assertEqual(self.audit(user=self.exec_user(), extra_args=["--allow-exec-credentials"]), 0)
+        self.assertTrue(os.path.exists(self.marker))
+        self.assertEqual(self.audit(cluster={"proxy-url": "http://p.example"},
+                                    extra_args=["--allow-exec-credentials"]), 2)
+
+    def test_unselected_context_with_exec_is_ignored(self):
+        self.assertEqual(self.audit(), 0)
+        self.assertFalse(os.path.exists(self.marker))
+
+    def test_raw_kubeconfig_is_never_requested(self):
+        with self.assertRaises(Refused):
+            Kubectl.check(["config", "view", "--raw"])
+        with self.assertRaises(Refused):
+            Kubectl.check(["config", "view", "--flatten"])

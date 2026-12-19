@@ -8,7 +8,7 @@ import sys
 from . import __version__
 from .checks import SEVERITIES, run_checks
 from .collect import collect
-from .kubectl import Kubectl, Refused
+from .kubectl import Kubectl, Refused, preflight
 from .report import summary_counts, to_html, to_json, to_markdown
 
 
@@ -44,6 +44,9 @@ def cmd_audit(args):
     say(f"k8s-readonly-audit {__version__}: context '{args.context}', read-only, "
         f"{args.pause:g}s pause between commands")
     try:
+        preflight(kube, allow_exec_credentials=args.allow_exec_credentials)
+        if args.allow_exec_credentials:
+            say("warning: --allow-exec-credentials: credential commands in the kubeconfig will run on this machine")
         snapshot = collect(kube, namespaces=args.namespace, logs=args.logs, log_tail=args.log_tail,
                            log_bytes=args.log_bytes, log_max=args.log_max, say=say)
     except RuntimeError as exc:
@@ -93,6 +96,10 @@ def main(argv=None):
     p.add_argument("--timeout", type=int, default=60, help="seconds per command (default 60)")
     p.add_argument("--kubectl", default="kubectl", help="kubectl command to use (default: kubectl)")
     p.add_argument("--kubeconfig", help="kubeconfig file, when not the default one")
+    p.add_argument("--allow-exec-credentials", action="store_true",
+                   help="allow a kubeconfig whose user runs a command (exec) or auth-provider plugin to get "
+                   "credentials. Those commands run on this machine as you: use only with your own kubeconfig, never "
+                   "with one you received")
     p.set_defaults(func=cmd_audit)
 
     p = sub.add_parser("analyze", parents=[shared], help="write the report again from a saved snapshot (no cluster access)")

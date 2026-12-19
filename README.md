@@ -118,6 +118,7 @@ templates are matched to host-backed PersistentVolumes they can bind.
 | `--include-system` | Also report on `kube-system` and system accounts (also done for a namespace named with `-n`). |
 | `--pause SECONDS` | Wait between commands. Default 0.3. |
 | `--kubeconfig FILE`, `--kubectl CMD` | Another kubeconfig file; another kubectl-compatible command. |
+| `--allow-exec-credentials` | Allow a kubeconfig whose user runs a credential command (`exec`, `auth-provider`). Only for your own kubeconfig: the command runs on your machine. |
 | `--fail-on SEVERITY` | Exit with 1 when a finding of this severity or higher exists. For pipelines. |
 | `-o FOLDER` | Output folder. Default `k8s-audit-out`. |
 
@@ -146,6 +147,13 @@ continues.
 
 If you are the reviewer and not the cluster owner, send the owner the YAML file and these three lines: they run the
 script and hand you `auditor.kubeconfig`.
+
+Treat a kubeconfig you receive like a script: a `users[].user.exec` or `auth-provider` entry runs a program on your
+machine as you, `proxy-url` sends your traffic elsewhere and `as`/`as-groups` act as another identity. Before any
+command that talks to the cluster, the tool reads the selected entry with `kubectl config view --minify` (credentials
+redacted, nothing run) and refuses all of these. The file written by `make-kubeconfig.sh` holds only a server, its
+CA and a token. If you review with your own kubeconfig and its cloud login plugin, pass `--allow-exec-credentials`;
+never use that flag with a kubeconfig someone else gave you.
 
 ## Try it on a throwaway cluster
 
