@@ -19,7 +19,8 @@ metadata:
   name: readonly-auditor
 rules:
   - apiGroups: [""]
-    resources: [namespaces, nodes, pods, services, serviceaccounts, configmaps]
+    resources: [namespaces, nodes, pods, services, serviceaccounts, configmaps, persistentvolumeclaims,
+                persistentvolumes]
     verbs: [get, list]
   - apiGroups: [""]
     resources: [pods/log]          # only used with --logs; delete this rule if you will not use it
@@ -29,6 +30,13 @@ rules:
     verbs: [get, list]
   - apiGroups: [rbac.authorization.k8s.io]
     resources: [roles, rolebindings, clusterroles, clusterrolebindings]
+    verbs: [get, list]
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [mutatingwebhookconfigurations, validatingwebhookconfigurations, validatingadmissionpolicies,
+                validatingadmissionpolicybindings]
+    verbs: [get, list]
+  - apiGroups: [apiregistration.k8s.io]
+    resources: [apiservices]
     verbs: [get, list]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

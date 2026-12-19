@@ -68,7 +68,7 @@ reports: k8s-audit-out/report.html (open in a browser), report.md and report.jso
 | RBAC-06 | Medium | Accounts that can read all secrets in their scope | 5.1.2 |
 | RBAC-07 | Medium | Permissions given to the default service account | 5.1.5 |
 | POD-01 | Critical | Privileged containers | 5.2.2 |
-| POD-02 | Critical | Sensitive host folders mounted into pods (runtime socket, `/`, `/etc`, kubelet folder and similar) | 5.2.12 |
+| POD-02 | Critical | Sensitive host folders mounted into pods, directly or through a host-backed PersistentVolume (runtime socket, `/`, `/etc`, `/usr`, kubelet and k3s folders and similar) | 5.2.12 |
 | POD-03 | High | Pods sharing the node's network, process or IPC namespace | 5.2.3, 5.2.4, 5.2.5 |
 | POD-04 | High | Containers with powerful Linux capabilities added | 5.2.9 |
 | POD-05 | High | Credentials written directly into pod definitions | - |
@@ -85,6 +85,11 @@ reports: k8s-audit-out/report.html (open in a browser), report.md and report.jso
 | NET-02 | Info | Services reachable from outside the cluster | - |
 | NET-03 | Low | Ingresses without TLS | - |
 | NS-01 | Medium | Namespaces where risky pod settings are not blocked (Pod Security Standards) | 5.2.1 |
+| ADM-01 | Critical | Mutating webhooks that send pods or secrets outside the cluster | - |
+| ADM-02 | High | Validating webhooks that send pods or secrets outside the cluster | - |
+| ADM-03 | High | Webhooks and API extensions with weak TLS checks (no caBundle on a URL webhook, `insecureSkipTLSVerify`) | - |
+| ADM-04 | Medium | Validating webhooks that let requests through when they fail (`failurePolicy: Ignore`) | - |
+| ADM-05 | Low | Admission policies that only warn or audit | - |
 | INFO-01 | Info | The review ran with full administrator rights | - |
 | INFO-02 | Info | Versions in use (API server, kubelet, operating system, kernel, container runtime) | - |
 

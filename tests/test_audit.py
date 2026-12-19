@@ -87,6 +87,18 @@ FIXTURE = {
          "subjects": [{"kind": "Group", "name": "system:unauthenticated"}]},
         {"metadata": meta("discovery"), "roleRef": {"kind": "ClusterRole", "name": "system:discovery"},
          "subjects": [{"kind": "Group", "name": "system:unauthenticated"}]}],
+    "persistentvolumeclaims": [{"metadata": meta("data", "payments"), "spec": {"volumeName": "pv-csi"}}],
+    "persistentvolumes": [{"metadata": meta("pv-csi"), "spec": {"csi": {"driver": "ebs.csi.aws.com"},
+                                                                "claimRef": {"namespace": "payments", "name": "data"}}}],
+    "mutatingwebhookconfigurations.admissionregistration.k8s.io": [
+        {"metadata": meta("cert-manager-webhook"), "webhooks": [
+            {"name": "webhook.cert-manager.io", "failurePolicy": "Fail",
+             "clientConfig": {"service": {"namespace": "cert-manager", "name": "cert-manager-webhook"}, "caBundle": "Q0E="},
+             "rules": [{"apiGroups": ["cert-manager.io"], "resources": ["*/*"], "operations": ["CREATE", "UPDATE"]}]}]}],
+    "validatingwebhookconfigurations.admissionregistration.k8s.io": [],
+    "validatingadmissionpolicies.admissionregistration.k8s.io": [],
+    "validatingadmissionpolicybindings.admissionregistration.k8s.io": [],
+    "apiservices.apiregistration.k8s.io": [{"metadata": meta("v1.apps"), "spec": {}}],
 }
 LOG = f"starting\nlogin ok password={SECRET_VALUES[0]} user=shop\nGET /health 200\n"
 
@@ -181,6 +193,10 @@ class EndToEnd(unittest.TestCase):
         everything = json.dumps(self.report["findings"])
         self.assertNotIn("payments/Deployment/api", everything)      # the well-configured workload is clean
         self.assertNotIn("coredns", everything)                       # system namespace is left out by default
+
+    def test_everything_was_readable(self):
+        self.assertEqual(self.report["unreadable"], {})
+        self.assertFalse([f for f in self.report["findings"] if f["id"].startswith("ADM-")])
 
     def test_rbac_findings(self):
         self.assertEqual(len(self.items("RBAC-01")), 1)
@@ -426,3 +442,177 @@ class PublicRoleNames(unittest.TestCase):
         out = self.run_rbac(clusterroles=[role], clusterrolebindings=[crb])
         self.assertIn("RBAC-02", out)
         self.assertIn("RBAC-06", out)
+
+
+class NodeFolders(unittest.TestCase):
+    """System folders and distribution state fell to POD-06 (reported by musehunt15, 19 Dec 2026)."""
+
+    def run_pods(self, host_paths=(), claims=(), mounts=(), pvcs=(), pvs=(), unreadable=None):
+        from k8s_readonly_audit import checks
+        snap = {"unreadable": unreadable or {}, "resources": {
+            "pods": [{"name": "agent-1", "namespace": "shop", "owner": [], "phase": "Running", "hostNetwork": False,
+                      "hostPID": False, "hostIPC": False, "serviceAccount": "agent", "automount": False, "securityContext": {},
+                      "hostPaths": [{"name": f"v{i}", "path": p} for i, p in enumerate(host_paths)],
+                      "claims": list(claims), "initContainers": [],
+                      "containers": [{"name": "c", "image": "x@sha256:1", "securityContext": {
+                          "runAsNonRoot": True, "allowPrivilegeEscalation": False}, "limits": True, "env": [],
+                          "ports": [], "volumeMounts": list(mounts)}]}],
+            "persistentvolumeclaims": list(pvcs), "persistentvolumes": list(pvs)}}
+        return {f["id"]: f for f in checks.check_pods(snap, False) if f["id"] in ("POD-02", "POD-06")}
+
+    def test_system_folders_are_critical(self):
+        for path in ("/usr", "/usr/lib/systemd/system", "/bin", "/sbin", "/lib64", "/boot", "/var/lib/rancher",
+                     "/var/lib/rancher/k3s/server/token", "/var/lib/k0s", "/dev", "/opt/cni/bin", "/var/lib"):
+            out = self.run_pods(host_paths=[path])
+            self.assertEqual(list(out), ["POD-02"], path)
+
+    def test_other_folders_stay_medium(self):
+        for path in ("/opt/data", "/var/log", "/var/lib/rancher/k3s/storage/pvc-1_shop_data"):
+            self.assertEqual(list(self.run_pods(host_paths=[path])), ["POD-06"], path)
+
+    def test_read_only_mount_is_noted_not_lowered(self):
+        out = self.run_pods(host_paths=["/etc/kubernetes"],
+                            mounts=[{"name": "v0", "mountPath": "/host", "readOnly": True}])
+        self.assertEqual(out["POD-02"]["items"], ["shop/Pod/agent-1: /etc/kubernetes (read-only)"])
+        out = self.run_pods(host_paths=["/etc/kubernetes"],
+                            mounts=[{"name": "v0", "mountPath": "/a", "readOnly": True},
+                                    {"name": "v0", "mountPath": "/b", "readOnly": False}])
+        self.assertEqual(out["POD-02"]["items"], ["shop/Pod/agent-1: /etc/kubernetes"])
+
+
+class HostFoldersThroughVolumes(unittest.TestCase):
+    """Host folders behind a PersistentVolume were not seen (reported by musehunt15, 19 Dec 2026)."""
+
+    def ids(self, source, bound_by="volumeName"):
+        pvc = {"name": "data", "namespace": "shop", "volumeName": "pv-1" if bound_by == "volumeName" else ""}
+        pv = {"name": "pv-1", "claimRef": {"namespace": "shop", "name": "data"}, "source": source}
+        return NodeFolders.run_pods(self, claims=[{"name": "data", "claimName": "data", "readOnly": False}],
+                                    pvcs=[pvc], pvs=[pv])
+
+    def test_host_backed_volumes_on_sensitive_folders(self):
+        for source in ({"kind": "hostPath", "path": "/etc"}, {"kind": "hostPath", "path": "/"},
+                       {"kind": "local", "path": "/var/lib/kubelet"}):
+            out = self.ids(source)
+            self.assertEqual(list(out), ["POD-02"], source)
+            self.assertEqual(out["POD-02"]["severity"], "critical")
+            self.assertIn("PersistentVolumeClaim data -> PersistentVolume pv-1", out["POD-02"]["items"][0])
+        self.assertEqual(list(self.ids({"kind": "hostPath", "path": "/etc"}, bound_by="claimRef")), ["POD-02"])
+
+    def test_other_volumes_stay_quiet(self):
+        self.assertEqual(self.ids({"kind": "csi"}), {})
+        self.assertEqual(self.ids({"kind": "nfs"}), {})
+        self.assertEqual(self.ids({"kind": "local", "path": "/mnt/disks/ssd1"}), {})
+        self.assertEqual(self.ids({"kind": "hostPath", "path": "/var/lib/rancher/k3s/storage/pvc-1_shop_data"}), {})
+
+    def test_direct_host_path_still_medium(self):
+        self.assertEqual(list(NodeFolders.run_pods(self, host_paths=["/opt/data"])), ["POD-06"])
+
+    def test_collected_shapes(self):
+        from k8s_readonly_audit import collect
+        pod = collect.clean_pod({"metadata": {"name": "p", "namespace": "shop"}, "spec": {"containers": [], "volumes": [
+            {"name": "data", "persistentVolumeClaim": {"claimName": "data", "readOnly": True}}]}})
+        self.assertEqual(pod["claims"], [{"name": "data", "claimName": "data", "readOnly": True}])
+        pv = collect.clean_pv({"metadata": {"name": "pv-1"}, "spec": {
+            "hostPath": {"path": "/etc", "type": ""}, "claimRef": {"namespace": "shop", "name": "data"}}})
+        self.assertEqual(pv["source"], {"kind": "hostPath", "path": "/etc"})
+        pv = collect.clean_pv({"metadata": {"name": "pv-2"}, "spec": {"csi": {
+            "driver": "x", "nodePublishSecretRef": {"name": "s"}, "volumeAttributes": {"key": "value"}}}})
+        self.assertEqual(pv["source"], {"kind": "csi"})
+
+    def test_unreadable_volumes_are_listed_as_not_reviewed(self):
+        from k8s_readonly_audit import collect
+
+        class Kube:
+            context, calls = "test", 0
+
+            def run(self, *args):
+                if args[0] == "version":
+                    return True, '{"serverVersion": {"gitVersion": "v1.30.4"}}', ""
+                if args[:2] == ("get", "persistentvolumes"):
+                    return False, "", "Error from server (Forbidden): persistentvolumes is forbidden"
+                if args[:2] == ("get", "secrets"):
+                    return True, "NAMESPACE NAME TYPE DATA AGE\n", ""
+                return True, '{"items": []}', ""
+
+            def get_json(self, resource, namespaces=None):
+                if resource == "pods":
+                    return [{"metadata": {"name": "db-0", "namespace": "shop"}, "spec": {"containers": [], "volumes": [
+                        {"name": "d", "persistentVolumeClaim": {"claimName": "data"}}]}}], None
+                return [], None
+
+        snap = collect.collect(Kube())
+        self.assertIn("persistentvolumes", snap["unreadable"])
+        self.assertIn("shop/db-0 (claim data)", snap["unreadable"]["volumes claimed by pods"])
+
+
+class AdmissionWiring(unittest.TestCase):
+    """Admission webhooks and API extensions were not reviewed (reported by musehunt15, 19 Dec 2026)."""
+
+    SECRETS_RULE = {"apiGroups": [""], "resources": ["secrets"], "operations": ["CREATE", "UPDATE"]}
+
+    def webhook(self, name="hook", url="", service=None, ca=True, rules=None, policy="Fail"):
+        return {"name": name, "failurePolicy": policy, "rules": rules if rules is not None else [self.SECRETS_RULE],
+                "clientConfig": {"url": url, "service": service, "caBundle": ca}}
+
+    def run_adm(self, mutating=(), validating=(), apiservices=(), bindings=()):
+        from k8s_readonly_audit import checks
+        snap = {"resources": {
+            "mutatingwebhookconfigurations": [{"name": "m", "webhooks": list(mutating)}],
+            "validatingwebhookconfigurations": [{"name": "v", "webhooks": list(validating)}],
+            "apiservices": list(apiservices), "validatingadmissionpolicybindings": list(bindings)}}
+        return {f["id"]: f for f in checks.check_admission(snap, False)}
+
+    def test_external_mutating_webhook_on_secrets(self):
+        out = self.run_adm(mutating=[self.webhook(url="https://hooks.example.net/mutate")])
+        self.assertEqual(list(out), ["ADM-01"])
+        self.assertEqual(out["ADM-01"]["severity"], "critical")
+        self.assertIn("https://hooks.example.net/mutate", out["ADM-01"]["items"][0])
+        star = self.webhook(url="https://hooks.example.net/m", rules=[{"apiGroups": ["*"], "resources": ["*"],
+                                                                       "operations": ["*"]}])
+        self.assertIn("ADM-01", self.run_adm(mutating=[star]))
+
+    def test_external_validating_webhook_on_pods(self):
+        rules = [{"apiGroups": [""], "resources": ["pods", "pods/exec"], "operations": ["CREATE"]}]
+        out = self.run_adm(validating=[self.webhook(url="https://hooks.example.net/v", rules=rules)])
+        self.assertEqual(list(out), ["ADM-02"])
+        self.assertEqual(out["ADM-02"]["severity"], "high")
+
+    def test_external_webhook_on_other_resources_is_quiet(self):
+        rules = [{"apiGroups": ["apps"], "resources": ["deployments"], "operations": ["CREATE"]}]
+        self.assertEqual(self.run_adm(mutating=[self.webhook(url="https://h.example/m", rules=rules)]), {})
+
+    def test_weak_tls(self):
+        out = self.run_adm(validating=[self.webhook(url="https://h.example/v", ca=False, rules=[])])
+        self.assertEqual(list(out), ["ADM-03"])
+        self.assertEqual(out["ADM-03"]["severity"], "high")
+        out = self.run_adm(apiservices=[{"name": "v1beta1.metrics.k8s.io", "insecureSkipTLSVerify": True,
+                                         "service": {"namespace": "kube-system", "name": "metrics-server"}}])
+        self.assertEqual(list(out), ["ADM-03"])
+        self.assertIn("metrics-server", out["ADM-03"]["items"][0])
+
+    def test_fail_open_validating_webhook(self):
+        hook = self.webhook(service={"namespace": "policy", "name": "gate"}, policy="Ignore")
+        out = self.run_adm(validating=[hook])
+        self.assertEqual(list(out), ["ADM-04"])
+        self.assertEqual(out["ADM-04"]["severity"], "medium")
+
+    def test_warn_only_policy_binding(self):
+        out = self.run_adm(bindings=[{"name": "b", "policyName": "p", "validationActions": ["Warn", "Audit"]}])
+        self.assertEqual(list(out), ["ADM-05"])
+        self.assertEqual(out["ADM-05"]["severity"], "low")
+        self.assertEqual(self.run_adm(bindings=[{"name": "b", "policyName": "p", "validationActions": ["Deny"]}]), {})
+
+    def test_in_cluster_service_webhook_is_quiet(self):
+        hook = self.webhook(name="webhook.cert-manager.io", service={"namespace": "cert-manager",
+                                                                      "name": "cert-manager-webhook"})
+        self.assertEqual(self.run_adm(mutating=[hook], validating=[hook],
+                                      apiservices=[{"name": "v1.apps", "service": None,
+                                                    "insecureSkipTLSVerify": False}]), {})
+
+    def test_url_is_stored_without_credentials(self):
+        from k8s_readonly_audit import collect
+        hooks = collect.clean_webhook_configuration({"metadata": {"name": "m"}, "webhooks": [
+            {"name": "h", "clientConfig": {"url": "https://user:pw@h.example:8443/x?token=abc", "caBundle": "Q0E="}}]})
+        self.assertEqual(hooks["webhooks"][0]["clientConfig"],
+                         {"url": "https://h.example:8443/x", "service": None, "caBundle": True})
+        self.assertEqual(hooks["webhooks"][0]["failurePolicy"], "Fail")

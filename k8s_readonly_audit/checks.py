@@ -11,9 +11,15 @@ DANGEROUS_CAPS = {"SYS_ADMIN", "NET_ADMIN", "SYS_PTRACE", "SYS_MODULE", "DAC_REA
                   "NET_RAW", "SYS_CHROOT", "BPF", "ALL"}
 # Host folders that give control of the node or other workloads' credentials. A hostPath is sensitive when it is one
 # of these, lies inside one, or is a parent that contains one (/, /var, /run). /var/run is the same as /run.
-SENSITIVE_HOST_DIRS = ("/etc", "/root", "/proc", "/sys", "/home", "/etc/kubernetes", "/var/lib/kubelet",
-                       "/var/lib/docker", "/var/lib/containerd", "/var/lib/etcd",
-                       "/run/docker", "/run/containerd", "/run/crio", "/run/podman", "/run/cri-dockerd")
+SENSITIVE_HOST_DIRS = ("/etc", "/root", "/proc", "/sys", "/dev", "/home", "/boot",
+                       # binaries and libraries the node runs as root (report, 19 Dec 2026)
+                       "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/opt/cni",
+                       # kubelet, runtime and distribution state: credentials, certificates, join tokens
+                       "/var/lib/kubelet", "/var/lib/docker", "/var/lib/containerd", "/var/lib/etcd",
+                       "/var/lib/rancher", "/var/lib/k0s", "/var/lib/cni", "/var/snap/microk8s",
+                       "/run/docker", "/run/containerd", "/run/crio", "/run/podman", "/run/cri-dockerd", "/run/k3s")
+# Per-volume folders of the k3s local-path provisioner: each pod only sees its own volume there.
+ORDINARY_HOST_DIRS = ("/var/lib/rancher/k3s/storage",)
 # Container runtime sockets are matched by file name wherever they sit (report, 19 Dec 2026).
 RUNTIME_SOCKETS = {"docker.sock", "containerd.sock", "crio.sock", "podman.sock", "cri-dockerd.sock",
                    "dockershim.sock"}
@@ -39,6 +45,8 @@ def is_sensitive_host_path(path):
     norm = normalise_host_path(path)
     if norm.rsplit("/", 1)[-1] in RUNTIME_SOCKETS:
         return True
+    if any(norm.startswith(d + "/") for d in ORDINARY_HOST_DIRS):
+        return False
     prefix = norm.rstrip("/") + "/"
     return any(norm == d or norm.startswith(d + "/") or d.startswith(prefix) for d in SENSITIVE_HOST_DIRS)
 
@@ -224,8 +232,25 @@ def _effective(container, pod, key):
     return pod["securityContext"].get(key) if value is None else value
 
 
+def _storage_index(snap):
+    res = snap["resources"]
+    return ({(c["namespace"], c["name"]): c for c in res.get("persistentvolumeclaims", [])},
+            {v["name"]: v for v in res.get("persistentvolumes", [])})
+
+
+def _claimed_volume(volumes, namespace, claim_name):
+    """The PersistentVolume bound to a claim, by the claim's volumeName or the volume's claimRef."""
+    claims, pvs = volumes
+    claim = claims.get((namespace, claim_name))
+    if claim and claim.get("volumeName") in pvs:
+        return pvs[claim["volumeName"]]
+    return next((v for v in pvs.values()
+                 if v.get("claimRef") == {"namespace": namespace, "name": claim_name}), None)
+
+
 def check_pods(snap, include_system):
     buckets = defaultdict(list)
+    volumes = _storage_index(snap)
     for pod in snap["resources"].get("pods", []):
         if pod["namespace"] in SYSTEM_NAMESPACES and not include_system:
             continue
@@ -238,9 +263,23 @@ def check_pods(snap, include_system):
             buckets["host-ns"].append(f"{name}: hostPID")
         if pod["hostIPC"]:
             buckets["host-ns"].append(f"{name}: hostIPC")
-        for mount in pod["hostPaths"]:
-            key = "hostpath-sensitive" if is_sensitive_host_path(mount["path"]) else "hostpath"
-            buckets[key].append(f"{name}: {mount['path']}")
+        mounts = defaultdict(list)
+        for container in pod["containers"] + pod["initContainers"]:
+            for mount in container.get("volumeMounts") or []:
+                mounts[mount.get("name")].append(bool(mount.get("readOnly")))
+        for volume in pod["hostPaths"]:
+            # Read-only does not lower the severity: reading /etc/kubernetes or kubelet credentials is enough.
+            note = " (read-only)" if mounts.get(volume.get("name")) and all(mounts[volume.get("name")]) else ""
+            key = "hostpath-sensitive" if is_sensitive_host_path(volume["path"]) else "hostpath"
+            buckets[key].append(f"{name}: {volume['path']}{note}")
+        for claim in pod.get("claims", []):
+            pv = _claimed_volume(volumes, pod["namespace"], claim["claimName"])
+            if pv and pv["source"]["kind"] in ("hostPath", "local") and is_sensitive_host_path(pv["source"]["path"]):
+                # Ordinary node folders behind a volume are normal local storage and are not reported.
+                ro = claim.get("readOnly") or (mounts.get(claim.get("name")) and all(mounts[claim.get("name")]))
+                buckets["hostpath-sensitive"].append(
+                    f"{name}: {pv['source']['path']} through PersistentVolumeClaim {claim['claimName']} -> "
+                    f"PersistentVolume {pv['name']} ({pv['source']['kind']})" + (" (read-only)" if ro else ""))
         if pod["serviceAccount"] == "default" and pod["automount"] is not False:
             buckets["default-token"].append(name)
         for container in pod["containers"] + pod["initContainers"]:
@@ -274,8 +313,9 @@ def check_pods(snap, include_system):
          "A privileged container has full access to the node: it can read every other pod's data and take over the host.",
          "Remove privileged: true. Grant single capabilities where a real need exists."),
         ("POD-02", "hostpath-sensitive", "critical", "Sensitive host folders mounted into pods",
-         "Mounts such as the container runtime socket, /etc or the kubelet folder let the pod control the node or read "
-         "other workloads' credentials.",
+         "Mounts such as the container runtime socket, /etc, /usr or the kubelet folder let the pod control the node or "
+         "read other workloads' credentials, whether mounted directly or through a host-backed PersistentVolume. "
+         "Read-only mounts are included: reading node credentials is enough.",
          "Remove the hostPath volume. Use the Kubernetes API, a CSI driver or a projected volume for what the pod needs."),
         ("POD-03", "host-ns", "high", "Pods sharing the node's network, process or IPC namespace",
          "The pod can see or reach what the node sees: local-only services, other pods' processes, node traffic.",
@@ -404,7 +444,84 @@ def check_access(snap, include_system):
     return out
 
 
-ALL_CHECKS = [check_rbac, check_pods, check_data, check_network, check_namespaces, check_access]
+# Resources whose admission requests carry credentials or decide what runs (report, 19 Dec 2026).
+ADMISSION_SENSITIVE = {"secrets", "pods", "configmaps", "serviceaccounts"}
+
+
+def _webhook_covers_sensitive(webhook):
+    for rule in webhook["rules"]:
+        if not ({"", "*"} & set(rule["apiGroups"])):
+            continue
+        if any(r.split("/", 1)[0] in ADMISSION_SENSITIVE | {"*"} for r in rule["resources"]):
+            return True
+    return False
+
+
+def check_admission(snap, include_system):
+    """Look at how admission webhooks and API extensions are wired, not at whether they exist."""
+    res = snap["resources"]
+    external = {"mutating": [], "validating": []}
+    weak_tls, fail_open, warn_only = [], [], []
+    for kind, key in (("mutating", "mutatingwebhookconfigurations"), ("validating", "validatingwebhookconfigurations")):
+        for config in res.get(key, []):
+            for webhook in config.get("webhooks", []):
+                client = webhook["clientConfig"]
+                label = f"{kind.capitalize()}WebhookConfiguration {config['name']} / webhook {webhook['name']}"
+                sensitive = _webhook_covers_sensitive(webhook)
+                if client.get("url"):
+                    if sensitive:
+                        external[kind].append(f"{label}: sends requests to {client['url']}")
+                    if not client.get("caBundle"):
+                        weak_tls.append(f"{label}: {client['url']} with no caBundle (any certificate the API server "
+                                        "trusts is accepted)")
+                if kind == "validating" and sensitive and webhook.get("failurePolicy") == "Ignore":
+                    fail_open.append(f"{label}: failurePolicy Ignore")
+    for service in res.get("apiservices", []):
+        if service.get("insecureSkipTLSVerify"):
+            target = f"service {service['service']['namespace']}/{service['service']['name']}" \
+                if service.get("service") else "local"
+            weak_tls.append(f"APIService {service['name']} ({target}): insecureSkipTLSVerify true")
+    for binding in res.get("validatingadmissionpolicybindings", []):
+        actions = binding.get("validationActions") or []
+        if "Deny" not in actions:
+            warn_only.append(f"ValidatingAdmissionPolicyBinding {binding['name']} (policy {binding['policyName']}): "
+                             f"{', '.join(actions) or 'no actions'}")
+    out = []
+    if external["mutating"]:
+        out.append(finding("ADM-01", "critical", "Mutating webhooks that send pods or secrets outside the cluster",
+                           "The API server sends every matching object, including secret values and pod specs, to "
+                           "this address and applies the changes it returns. Whoever controls the address can read "
+                           "credentials and change what runs in the cluster.",
+                           "Run the webhook as an in-cluster Service, or narrow its rules so it does not receive "
+                           "secrets, pods, ConfigMaps or service accounts.", external["mutating"]))
+    if external["validating"]:
+        out.append(finding("ADM-02", "high", "Validating webhooks that send pods or secrets outside the cluster",
+                           "The API server sends every matching object, including secret values, to this address. "
+                           "Whoever controls it can read them and block or allow changes.",
+                           "Run the webhook as an in-cluster Service, or narrow its rules so it does not receive "
+                           "secrets, pods, ConfigMaps or service accounts.", external["validating"]))
+    if weak_tls:
+        out.append(finding("ADM-03", "high", "Webhooks and API extensions with weak TLS checks",
+                           "Without a pinned caBundle, or with insecureSkipTLSVerify, someone who can intercept the "
+                           "traffic can pose as the webhook or API extension.",
+                           "Set caBundle to the CA that issued the endpoint's certificate and remove "
+                           "insecureSkipTLSVerify.", weak_tls))
+    if fail_open:
+        out.append(finding("ADM-04", "medium", "Validating webhooks that let requests through when they fail",
+                           "With failurePolicy Ignore, a webhook that is down or slow lets every request in, so the "
+                           "check it enforces can be skipped by overloading or breaking it.",
+                           "Use failurePolicy Fail for webhooks that enforce security rules, and run them with more "
+                           "than one replica.", fail_open))
+    if warn_only:
+        out.append(finding("ADM-05", "low", "Admission policies that only warn or audit",
+                           "These ValidatingAdmissionPolicy bindings record or warn about violations but do not "
+                           "block them.",
+                           "Add Deny to validationActions once the policy has been checked against existing "
+                           "workloads.", warn_only))
+    return out
+
+
+ALL_CHECKS = [check_rbac, check_pods, check_data, check_network, check_namespaces, check_admission, check_access]
 
 
 def run_checks(snapshot, include_system=False):

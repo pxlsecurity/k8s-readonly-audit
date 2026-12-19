@@ -9,12 +9,23 @@ from .masking import classify_named_value, mask, scan_text
 
 RESOURCES = ["namespaces", "nodes", "pods", "services", "ingresses.networking.k8s.io",
              "networkpolicies.networking.k8s.io", "serviceaccounts", "roles.rbac.authorization.k8s.io",
-             "rolebindings.rbac.authorization.k8s.io", "configmaps"]
-CLUSTER_RESOURCES = ["clusterroles.rbac.authorization.k8s.io", "clusterrolebindings.rbac.authorization.k8s.io"]
+             "rolebindings.rbac.authorization.k8s.io", "configmaps", "persistentvolumeclaims"]
+CLUSTER_RESOURCES = ["clusterroles.rbac.authorization.k8s.io", "clusterrolebindings.rbac.authorization.k8s.io",
+                     "persistentvolumes",
+                     "mutatingwebhookconfigurations.admissionregistration.k8s.io",
+                     "validatingwebhookconfigurations.admissionregistration.k8s.io",
+                     "validatingadmissionpolicies.admissionregistration.k8s.io",
+                     "validatingadmissionpolicybindings.admissionregistration.k8s.io",
+                     "apiservices.apiregistration.k8s.io"]
 SHORT = {"ingresses.networking.k8s.io": "ingresses", "networkpolicies.networking.k8s.io": "networkpolicies",
          "roles.rbac.authorization.k8s.io": "roles", "rolebindings.rbac.authorization.k8s.io": "rolebindings",
          "clusterroles.rbac.authorization.k8s.io": "clusterroles",
-         "clusterrolebindings.rbac.authorization.k8s.io": "clusterrolebindings"}
+         "clusterrolebindings.rbac.authorization.k8s.io": "clusterrolebindings",
+         "mutatingwebhookconfigurations.admissionregistration.k8s.io": "mutatingwebhookconfigurations",
+         "validatingwebhookconfigurations.admissionregistration.k8s.io": "validatingwebhookconfigurations",
+         "validatingadmissionpolicies.admissionregistration.k8s.io": "validatingadmissionpolicies",
+         "validatingadmissionpolicybindings.admissionregistration.k8s.io": "validatingadmissionpolicybindings",
+         "apiservices.apiregistration.k8s.io": "apiservices"}
 NOISY_CONFIGMAPS = re.compile(r"^(kube-root-ca\.crt|extension-apiserver-authentication|istio-ca-root-cert|"
                               r"openshift-service-ca\.crt)$")
 
@@ -58,6 +69,9 @@ def clean_pod(item):
         "securityContext": spec.get("securityContext") or {},
         "hostPaths": [{"name": v.get("name"), "path": v["hostPath"].get("path", "")} for v in spec.get("volumes") or []
                       if v.get("hostPath")],
+        "claims": [{"name": v.get("name"), "claimName": v["persistentVolumeClaim"].get("claimName", ""),
+                    "readOnly": bool(v["persistentVolumeClaim"].get("readOnly"))}
+                   for v in spec.get("volumes") or [] if v.get("persistentVolumeClaim")],
         "containers": [_container(c) for c in spec.get("containers") or []],
         "initContainers": [_container(c) for c in spec.get("initContainers") or []],
     })
@@ -133,10 +147,78 @@ def clean_namespace(item):
     return out
 
 
+def clean_pvc(item):
+    out = _meta(item)
+    out["volumeName"] = (item.get("spec") or {}).get("volumeName", "")
+    return out
+
+
+PV_SOURCES = ("hostPath", "local", "csi", "nfs", "iscsi", "fc", "rbd", "cephfs", "glusterfs", "awsElasticBlockStore",
+              "gcePersistentDisk", "azureDisk", "azureFile", "vsphereVolume", "cinder", "portworxVolume", "flexVolume")
+
+
+def clean_pv(item):
+    """Only the kind of storage and, for host-backed volumes, the node path. Driver attributes are left out."""
+    spec = item.get("spec") or {}
+    out = _meta(item)
+    claim = spec.get("claimRef") or {}
+    out["claimRef"] = {"namespace": claim.get("namespace", ""), "name": claim.get("name", "")}
+    kind = next((k for k in PV_SOURCES if spec.get(k)), "other")
+    out["source"] = {"kind": kind}
+    if kind in ("hostPath", "local"):
+        out["source"]["path"] = (spec[kind] or {}).get("path", "")
+    return out
+
+
+def _safe_url(url):
+    """Scheme, host and path of a webhook URL: no user info, query or fragment."""
+    match = re.match(r"^([a-zA-Z][a-zA-Z0-9+.-]*://)(?:[^@/?#]*@)?([^/?#]*)([^?#]*)", url or "")
+    return "".join(match.groups()) if match else ""
+
+
+def _client_config(config):
+    config = config or {}
+    service = config.get("service") or {}
+    return {"url": _safe_url(config.get("url")) if config.get("url") else "",
+            "service": {"namespace": service.get("namespace", ""), "name": service.get("name", "")} if service else None,
+            "caBundle": bool(config.get("caBundle"))}
+
+
+def clean_webhook_configuration(item):
+    out = _meta(item)
+    out["webhooks"] = [{"name": w.get("name", ""), "clientConfig": _client_config(w.get("clientConfig")),
+                        "failurePolicy": w.get("failurePolicy") or "Fail",
+                        "rules": [{"apiGroups": r.get("apiGroups") or [], "resources": r.get("resources") or [],
+                                   "operations": r.get("operations") or []} for r in w.get("rules") or []]}
+                       for w in item.get("webhooks") or []]
+    return out
+
+
+def clean_policy_binding(item):
+    spec = item.get("spec") or {}
+    out = _meta(item)
+    out.update({"policyName": spec.get("policyName", ""), "validationActions": spec.get("validationActions") or []})
+    return out
+
+
+def clean_apiservice(item):
+    spec = item.get("spec") or {}
+    out = _meta(item)
+    service = spec.get("service") or {}
+    out.update({"service": {"namespace": service.get("namespace", ""), "name": service.get("name", "")} if service
+                else None, "insecureSkipTLSVerify": bool(spec.get("insecureSkipTLSVerify")),
+                "caBundle": bool(spec.get("caBundle"))})
+    return out
+
+
 CLEANERS = {"pods": clean_pod, "configmaps": clean_configmap, "roles": clean_role, "clusterroles": clean_role,
             "rolebindings": clean_binding, "clusterrolebindings": clean_binding, "services": clean_service,
             "ingresses": clean_ingress, "nodes": clean_node, "namespaces": clean_namespace,
-            "networkpolicies": _meta, "serviceaccounts": _meta}
+            "networkpolicies": _meta, "serviceaccounts": _meta, "persistentvolumeclaims": clean_pvc,
+            "persistentvolumes": clean_pv, "mutatingwebhookconfigurations": clean_webhook_configuration,
+            "validatingwebhookconfigurations": clean_webhook_configuration,
+            "validatingadmissionpolicies": _meta, "validatingadmissionpolicybindings": clean_policy_binding,
+            "apiservices": clean_apiservice}
 
 
 def parse_secret_table(text, namespace=None):
@@ -198,6 +280,15 @@ def collect(kube, namespaces=None, logs=False, log_tail=200, log_bytes=262144, l
             snapshot["unreadable"][name] = error
         snapshot["resources"][name] = [CLEANERS[name](item) for item in items]
         say(f"  {name}: {len(items)}" + (f" ({error})" if error else ""))
+
+    unread_storage = [n for n in ("persistentvolumeclaims", "persistentvolumes") if n in snapshot["unreadable"]]
+    claimed = [f"{p['namespace']}/{p['name']} (claim {c['claimName']})" for p in snapshot["resources"]["pods"]
+               for c in p.get("claims", [])]
+    if unread_storage and claimed:
+        # Without volumes and claims these mounts cannot be checked for host folders: say so rather than pass them.
+        shown = ", ".join(claimed[:20]) + (f" and {len(claimed) - 20} more" if len(claimed) > 20 else "")
+        snapshot["unreadable"]["volumes claimed by pods"] = \
+            f"not checked for host folders because {' and '.join(unread_storage)} could not be read: {shown}"
 
     secrets = []
     for scope in ([["-A"]] if not namespaces else [["-n", ns] for ns in namespaces]):
