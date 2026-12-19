@@ -1420,3 +1420,16 @@ class EphemeralVolumes(unittest.TestCase):
         items = {"deployments.apps": [{"metadata": meta("web", "shop"), "spec": {"template": {"spec": other_class}}}],
                  "persistentvolumes": [self.pv("/etc")]}
         self.assertEqual(self.pods(items), {})
+
+
+class ControlSockets(unittest.TestCase):
+    """systemd, BuildKit and snapd sockets and systemd credentials are node takeover (report, 19 Dec 2026)."""
+
+    def test_paths(self):
+        from k8s_readonly_audit import checks
+        for p in ("/run/systemd/private", "/var/run/systemd/private", "/run/systemd", "/run/buildkit/buildkitd.sock",
+                  "/run/buildkit", "/tmp/buildkitd.sock", "/run/credentials", "/var/lib/systemd/credential.secret",
+                  "/var/lib/systemd", "/run/snapd.socket", "/run/dbus/system_bus_socket"):
+            self.assertTrue(checks.is_sensitive_host_path(p), p)
+        for p in ("/opt/data", "/srv/app-data", "/var/log"):
+            self.assertFalse(checks.is_sensitive_host_path(p), p)

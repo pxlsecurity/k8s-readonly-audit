@@ -21,12 +21,15 @@ SENSITIVE_HOST_DIRS = ("/etc", "/root", "/proc", "/sys", "/dev", "/home", "/boot
                        "/var/lib/rancher", "/var/lib/k0s", "/var/lib/cni", "/var/snap/microk8s",
                        # crontabs and at jobs: writing one runs code as root on the node
                        "/var/spool/cron", "/var/spool/at",
-                       "/run/docker", "/run/containerd", "/run/crio", "/run/podman", "/run/cri-dockerd", "/run/k3s")
+                       "/run/docker", "/run/containerd", "/run/crio", "/run/podman", "/run/cri-dockerd", "/run/k3s",
+                       # init-system and build-daemon control, systemd credentials and their host key (report, 19 Dec 2026)
+                       "/run/systemd", "/run/buildkit", "/run/credentials", "/var/lib/systemd", "/run/snapd.socket",
+                       "/run/snapd-snap.socket", "/run/dbus/system_bus_socket")
 # Per-volume folders of the k3s local-path provisioner: each pod only sees its own volume there.
 ORDINARY_HOST_DIRS = ("/var/lib/rancher/k3s/storage",)
 # Container runtime sockets are matched by file name wherever they sit (report, 19 Dec 2026).
 RUNTIME_SOCKETS = {"docker.sock", "containerd.sock", "crio.sock", "podman.sock", "cri-dockerd.sock",
-                   "dockershim.sock"}
+                   "dockershim.sock", "buildkitd.sock", "snapd.socket", "system_bus_socket"}
 
 
 def normalise_host_path(path):
