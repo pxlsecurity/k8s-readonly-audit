@@ -11,8 +11,9 @@ built to be safe to run on production:
 - **Secret values are never requested.** Secrets are listed as a table (name, type, number of keys), which the API
   server renders itself. The tool refuses to ask for a Secret in JSON or YAML.
 - **Credentials it finds are masked before they are written.** A password in a ConfigMap, an environment variable
-  or a log line appears as `la*** (20 characters, sha256 a9f46528)`: enough to find and rotate it, never enough to
-  use it. The snapshot file is sanitised the same way, so the output folder can be shared.
+  or a log line appears as `*** (20 characters, fingerprint 3f9c21d0)`: enough to find and rotate it, never enough to
+  use or guess it. The fingerprint uses a random key made for each run and never saved, so the same value
+  matches within one report but a reader cannot test guesses against it. The snapshot file is sanitised the same way, so the output folder can be shared.
 - **The cluster is always named.** `--context` is required, so a review can never run against whichever cluster
   happens to be current.
 - **Polite and accountable.** A pause between commands, about 20 commands for a whole cluster, and a log of every

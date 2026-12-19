@@ -177,7 +177,7 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.items("POD-07"), ["shop/Deployment/web (container web): host port 8080"])
         self.assertEqual(self.items("POD-12"), ["shop/Deployment/web (container web): shop/web"])
         self.assertEqual(len(self.items("POD-05")), 1)
-        self.assertIn("API_TOKEN = to*** (21 characters", self.items("POD-05")[0])
+        self.assertIn("API_TOKEN = *** (21 characters", self.items("POD-05")[0])
         everything = json.dumps(self.report["findings"])
         self.assertNotIn("payments/Deployment/api", everything)      # the well-configured workload is clean
         self.assertNotIn("coredns", everything)                       # system namespace is left out by default
@@ -245,9 +245,21 @@ class Gate(unittest.TestCase):
 class Masking(unittest.TestCase):
     def test_mask_never_contains_the_value(self):
         masked = masking.mask("lab-Sup3rS3cret-2026")
-        self.assertTrue(masked.startswith("la*** (20 characters, sha256 "))
+        self.assertTrue(masked.startswith("*** (20 characters, fingerprint "))
         self.assertNotIn("Sup3r", masked)
+        self.assertNotIn("la", masked.split("(")[0])
         self.assertNotIn("abc", masking.mask("abcdefg"))
+
+    def test_mask_cannot_be_used_to_check_guesses(self):
+        """A reader of the report must not be able to confirm a guessed password (report, 19 Dec 2026)."""
+        import hashlib, hmac
+        secret = "Sunshine2026!"
+        masked = masking.mask(secret)
+        self.assertEqual(masked, masking.mask(secret))   # same value, same fingerprint within one run
+        self.assertNotIn(hashlib.sha256(secret.encode()).hexdigest()[:8], masked)
+        for key in (b"", b"pxlsec", b"k8s-readonly-audit"):
+            self.assertNotIn(hmac.new(key, secret.encode(), hashlib.sha256).hexdigest()[:8], masked)
+        self.assertFalse(masked.startswith("Su"))
 
     def test_names_and_placeholders(self):
         self.assertIsNotNone(masking.classify_named_value("DB_PASSWORD", "hunter2hunter2"))

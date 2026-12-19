@@ -1,7 +1,9 @@
 """Recognise credential-like values and reduce them to something safe to write down."""
 
 import hashlib
+import hmac
 import re
+import secrets
 
 NAME_HINT = re.compile(r"(passw(or)?d|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|"
                        r"client[_-]?secret|credential|auth[_-]?key|encryption[_-]?key|signing[_-]?key|conn(ection)?[_-]?str)",
@@ -27,12 +29,16 @@ PLACEHOLDER = re.compile(r"^(\$\{.*\}|\$\(.*\)|\{\{.*\}\}|<.*>|%.*%|changeme|cha
                          r"x{3,}|\*{3,}|redacted|todo|your[-_].*|/[\w./\-]+)$", re.I)
 
 
+# A fresh random key per run, never written anywhere. The fingerprint matches the same value within one
+# report, but a reader of the report cannot test password guesses against it (no plain hash, no first letters).
+_RUN_KEY = secrets.token_bytes(32)
+
+
 def mask(value):
-    """Enough to recognise the value again, never enough to use it."""
+    """Enough to recognise the value again within one report, never enough to use or guess it."""
     value = str(value)
-    digest = hashlib.sha256(value.encode("utf-8", "replace")).hexdigest()[:8]
-    head = value[:2] if len(value) >= 12 else ""
-    return f"{head}*** ({len(value)} characters, sha256 {digest})"
+    digest = hmac.new(_RUN_KEY, value.encode("utf-8", "replace"), hashlib.sha256).hexdigest()[:8]
+    return f"*** ({len(value)} characters, fingerprint {digest})"
 
 
 def looks_like_placeholder(value):
