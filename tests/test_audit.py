@@ -24,6 +24,8 @@ def meta(name, namespace=None, **extra):
 
 
 def pod(name, namespace, containers, owner=None, **spec):
+    if owner:
+        owner = dict({"controller": True}, **owner)       # what the API server sets for a workload's own pods
     body = {"metadata": meta(name, namespace, ownerReferences=[owner] if owner else []),
             "spec": dict({"containers": containers}, **spec), "status": {"phase": "Running"}}
     return body
@@ -104,7 +106,7 @@ FIXTURE = {
 FIXTURE["deployments.apps"] = [{"metadata": meta("web", "shop"),
                                 "spec": {"replicas": 1, "template": {"spec": FIXTURE["pods"][0]["spec"]}}}]
 FIXTURE["replicasets.apps"] = [{"metadata": meta("web-7d9f8c6b5", "shop",
-                                                 ownerReferences=[{"kind": "Deployment", "name": "web"}]),
+                                                 ownerReferences=[{"kind": "Deployment", "name": "web", "controller": True}]),
                                 "spec": {"replicas": 1, "template": {"spec": FIXTURE["pods"][0]["spec"]}}}]
 for _key in ("daemonsets.apps", "statefulsets.apps", "jobs.batch", "cronjobs.batch", "endpointslices.discovery.k8s.io"):
     FIXTURE[_key] = []
@@ -738,8 +740,7 @@ class WorkloadTemplates(unittest.TestCase):
         items = {
             "deployments.apps": [{"metadata": meta("agent", "shop"), "spec": {"replicas": 1,
                                                                                "template": {"spec": spec}}}],
-            "replicasets.apps": [{"metadata": meta("agent-5f7c9", "shop", ownerReferences=[
-                {"kind": "Deployment", "name": "agent"}]), "spec": {"template": {"spec": spec}}}],
+            "replicasets.apps": [{"metadata": meta("agent-5f7c9", "shop", ownerReferences=[{"kind": "Deployment", "name": "agent", "controller": True}]), "spec": {"template": {"spec": spec}}}],
             "pods": [pod("agent-5f7c9-abcde", "shop", spec["containers"], owner={"kind": "ReplicaSet",
                                                                                   "name": "agent-5f7c9"},
                          **{k: v for k, v in spec.items() if k != "containers"})]}
@@ -751,8 +752,7 @@ class WorkloadTemplates(unittest.TestCase):
         items = {
             "cronjobs.batch": [{"metadata": meta("backup", "shop"), "spec": {
                 "schedule": "*/5 * * * *", "jobTemplate": {"spec": {"template": {"spec": spec}}}}}],
-            "jobs.batch": [{"metadata": meta("backup-29012345", "shop", ownerReferences=[
-                {"kind": "CronJob", "name": "backup"}]), "spec": {"template": {"spec": spec}}}],
+            "jobs.batch": [{"metadata": meta("backup-29012345", "shop", ownerReferences=[{"kind": "CronJob", "name": "backup", "controller": True}]), "spec": {"template": {"spec": spec}}}],
             "pods": [pod("backup-29012345-x1", "shop", spec["containers"], owner={"kind": "Job",
                                                                                   "name": "backup-29012345"},
                          **{k: v for k, v in spec.items() if k != "containers"})]}
@@ -924,3 +924,153 @@ class WebhookTakeover(unittest.TestCase):
         events = [{"apiGroups": [""], "resources": ["events"], "operations": ["CREATE"]}]
         self.assertEqual(self.run_case(rules=events), {})
         self.assertEqual(self.run_case(grant=False), {})
+
+
+def _owned(kind, name):
+    return [{"kind": kind, "name": name, "controller": True}]
+
+
+def _bad_spec():
+    spec = _pod_spec(volumes=[{"name": "k", "hostPath": {"path": "/etc/kubernetes"}}])
+    spec["containers"][0]["securityContext"]["privileged"] = True
+    return spec
+
+
+def _running(name, owner_kind, owner_name, spec, controller=True):
+    return pod(name, "shop", spec["containers"], owner={"kind": owner_kind, "name": owner_name,
+                                                        "controller": controller},
+               **{k: v for k, v in spec.items() if k != "containers"})
+
+
+class DivergentTemplates(unittest.TestCase):
+    """A running pod hid a different template (reported by musehunt15, 19 Dec 2026)."""
+
+    def pods(self, items):
+        from k8s_readonly_audit import checks
+        return {f["id"]: f["items"] for f in checks.check_pods(_snapshot(items), False)}
+
+    def assert_reported(self, out, label):
+        self.assertEqual(out.get("POD-01"), [f"{label} (container c)"])
+        self.assertEqual(out.get("POD-02"), [f"{label}: /etc/kubernetes"])
+
+    def test_paused_deployment_with_old_pod(self):
+        clean = _pod_spec()
+        items = {"deployments.apps": [{"metadata": meta("web", "shop"), "spec": {
+                     "paused": True, "template": {"spec": _bad_spec()}}}],
+                 "replicasets.apps": [{"metadata": meta("web-old", "shop", ownerReferences=_owned("Deployment", "web")),
+                                       "spec": {"replicas": 1, "template": {"spec": clean}}}],
+                 "pods": [_running("web-old-1", "ReplicaSet", "web-old", clean)]}
+        self.assert_reported(self.pods(items), "shop/Deployment/web (paused)")
+
+    def test_cronjob_edited_while_clean_job_runs(self):
+        clean = _pod_spec()
+        items = {"cronjobs.batch": [{"metadata": meta("backup", "shop"), "spec": {
+                     "schedule": "0 * * * *", "jobTemplate": {"spec": {"template": {"spec": _bad_spec()}}}}}],
+                 "jobs.batch": [{"metadata": meta("backup-1", "shop", ownerReferences=_owned("CronJob", "backup")),
+                                 "spec": {"template": {"spec": clean}}}],
+                 "pods": [_running("backup-1-x", "Job", "backup-1", clean)]}
+        self.assert_reported(self.pods(items), "shop/CronJob/backup (schedule 0 * * * *)")
+
+    def test_on_delete_statefulset(self):
+        items = {"statefulsets.apps": [{"metadata": meta("db", "shop"), "spec": {
+                     "replicas": 1, "updateStrategy": {"type": "OnDelete"}, "template": {"spec": _bad_spec()}}}],
+                 "pods": [_running("db-0", "StatefulSet", "db", _pod_spec())]}
+        self.assert_reported(self.pods(items), "shop/StatefulSet/db (updateStrategy OnDelete)")
+
+    def test_old_replicaset_under_clean_deployment(self):
+        clean = _pod_spec()
+        items = {"deployments.apps": [{"metadata": meta("web", "shop"), "spec": {"template": {"spec": clean}}}],
+                 "replicasets.apps": [
+                     {"metadata": meta("web-new", "shop", ownerReferences=_owned("Deployment", "web")),
+                      "spec": {"replicas": 1, "template": {"spec": clean}}},
+                     {"metadata": meta("web-old", "shop", ownerReferences=_owned("Deployment", "web")),
+                      "spec": {"replicas": 0, "template": {"spec": _bad_spec()}}}],
+                 "pods": [_running("web-new-1", "ReplicaSet", "web-new", clean)]}
+        self.assert_reported(self.pods(items), "shop/ReplicaSet/web-old (old revision of Deployment web)")
+
+    def test_suspended_job_under_clean_cronjob(self):
+        items = {"cronjobs.batch": [{"metadata": meta("backup", "shop"), "spec": {
+                     "schedule": "0 * * * *", "jobTemplate": {"spec": {"template": {"spec": _pod_spec()}}}}}],
+                 "jobs.batch": [{"metadata": meta("backup-9", "shop", ownerReferences=_owned("CronJob", "backup")),
+                                 "spec": {"suspend": True, "template": {"spec": _bad_spec()}}}]}
+        self.assert_reported(self.pods(items), "shop/Job/backup-9 (suspended, Job of CronJob backup)")
+
+    def test_owner_reference_without_controller(self):
+        items = {"deployments.apps": [{"metadata": meta("web", "shop"), "spec": {"template": {"spec": _bad_spec()}}}],
+                 "pods": [_running("loose", "Deployment", "web", _pod_spec(), controller=False)]}
+        self.assert_reported(self.pods(items), "shop/Deployment/web (no running pod)")
+
+    def test_clean_template_and_pod(self):
+        clean = _pod_spec()
+        items = {"deployments.apps": [{"metadata": meta("web", "shop"), "spec": {"paused": True,
+                                                                                 "template": {"spec": clean}}}],
+                 "replicasets.apps": [{"metadata": meta("web-1", "shop", ownerReferences=_owned("Deployment", "web")),
+                                       "spec": {"replicas": 0, "template": {"spec": clean}}}],
+                 "jobs.batch": [{"metadata": meta("done", "shop"), "spec": {"template": {"spec": _bad_spec()}},
+                                 "status": {"conditions": [{"type": "Complete", "status": "True"}]}}],
+                 "pods": [_running("web-1-a", "ReplicaSet", "web-1", clean)]}
+        self.assertEqual(self.pods(items), {})
+
+    def test_matching_privileged_pod_reported_once(self):
+        bad = _bad_spec()
+        items = {"deployments.apps": [{"metadata": meta("web", "shop"), "spec": {"paused": True,
+                                                                                 "template": {"spec": bad}}}],
+                 "replicasets.apps": [{"metadata": meta("web-1", "shop", ownerReferences=_owned("Deployment", "web")),
+                                       "spec": {"replicas": 0, "template": {"spec": bad}}}],
+                 "pods": [_running("web-1-a", "ReplicaSet", "web-1", bad)]}
+        self.assert_reported(self.pods(items), "shop/Deployment/web")
+
+
+class ClaimTemplates(unittest.TestCase):
+    """StatefulSet claim templates were not joined to volumes (reported by musehunt15, 19 Dec 2026)."""
+
+    def pods(self, templates, pvs, running=()):
+        from k8s_readonly_audit import checks
+        items = {"statefulsets.apps": [{"metadata": meta("db", "shop"), "spec": {
+                     "replicas": 0, "template": {"spec": _pod_spec()}, "volumeClaimTemplates": templates}}],
+                 "persistentvolumes": pvs, "pods": list(running)}
+        return {f["id"]: f["items"] for f in checks.check_pods(_snapshot(items), False)}
+
+    def pv(self, name, path, labels, kind="local", phase="Available", storage_class="", claim=None):
+        spec = {kind: {"path": path}, "storageClassName": storage_class}
+        if claim:
+            spec["claimRef"] = {"namespace": "shop", "name": claim}
+        return {"metadata": meta(name, labels=labels), "spec": spec, "status": {"phase": phase}}
+
+    def vct(self, selector=None, storage_class="", name="data"):
+        spec = {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}}
+        if storage_class is not None:
+            spec["storageClassName"] = storage_class
+        if selector:
+            spec["selector"] = selector
+        return {"metadata": {"name": name}, "spec": spec}
+
+    def test_selector_spellings(self):
+        pvs = [self.pv("node-etc", "/etc/kubernetes", {"disk": "node-etc"}),
+               self.pv("node-kubelet", "/var/lib/kubelet", {"tier": "kubelet"}, kind="hostPath")]
+        out = self.pods([self.vct({"matchLabels": {"disk": "node-etc"}})], pvs)
+        self.assertEqual(out["POD-02"], ["shop/StatefulSet/db (claim template data): /etc/kubernetes through "
+                                         "PersistentVolume node-etc (local, available)"])
+        out = self.pods([self.vct({"matchExpressions": [{"key": "tier", "operator": "In",
+                                                          "values": ["kubelet"]}]})], pvs)
+        self.assertEqual(out["POD-02"], ["shop/StatefulSet/db (claim template data): /var/lib/kubelet through "
+                                         "PersistentVolume node-kubelet (hostPath, available)"])
+
+    def test_cloud_claim_template_is_quiet(self):
+        pvs = [self.pv("node-etc", "/etc/kubernetes", {"disk": "node-etc"})]
+        self.assertEqual(self.pods([self.vct(storage_class="gp3")], pvs), {})
+        self.assertEqual(self.pods([self.vct({"matchLabels": {"disk": "other"}})], pvs), {})
+
+    def test_statefulset_without_claim_templates(self):
+        self.assertEqual(self.pods([], [self.pv("node-etc", "/etc/kubernetes", {"disk": "node-etc"})]), {})
+
+    def test_bound_claim_of_running_pod_reported_once(self):
+        pvs = [self.pv("node-etc", "/etc/kubernetes", {"disk": "node-etc"}, phase="Bound", claim="data-db-0")]
+        spec = _pod_spec(volumes=[{"name": "data", "persistentVolumeClaim": {"claimName": "data-db-0"}}])
+        running = _running("db-0", "StatefulSet", "db", spec)
+        out = self.pods([self.vct({"matchLabels": {"disk": "node-etc"}})], pvs, [running])
+        self.assertEqual(len(out["POD-02"]), 1)
+        self.assertIn("through PersistentVolumeClaim data-db-0", out["POD-02"][0])
+        out = self.pods([self.vct({"matchLabels": {"disk": "node-etc"}})], pvs)
+        self.assertEqual(out["POD-02"], ["shop/StatefulSet/db (claim template data): /etc/kubernetes through "
+                                         "PersistentVolume node-etc (local, bound to claim data-db-0)"])

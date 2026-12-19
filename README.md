@@ -103,8 +103,10 @@ with `-n kube-system`: system components legitimately run privileged, and listin
 act on. `kube-public` and `kube-node-lease` are reviewed like any other namespace.
 
 Pod checks cover running pods and the pod templates of Deployments, DaemonSets, StatefulSets, ReplicaSets, Jobs and
-CronJobs, so a CronJob between runs or a Deployment scaled to 0 is checked too. A workload with a running pod is
-reported once, under its own name.
+CronJobs, so a CronJob between runs, a Deployment scaled to 0 or paused, or an old ReplicaSet is checked too. What a
+running pod already shows is reported once, under the workload's name; a template that differs from its running pods
+is reported separately, with the reason when known (paused, suspended, OnDelete, old revision). StatefulSet claim
+templates are matched to host-backed PersistentVolumes they can bind.
 
 ## Options
 

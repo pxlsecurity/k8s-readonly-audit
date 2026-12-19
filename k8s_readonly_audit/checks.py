@@ -73,12 +73,18 @@ def finding(check, severity, title, why, fix, items):
             "items": sorted(set(items))}
 
 
+def _controller(obj):
+    """The owner that controls an object. Other owner references do not make it part of a workload. Snapshots
+    written before the controller flag was kept count their first owner (report, 19 Dec 2026)."""
+    return next((o for o in obj.get("owner") or [] if o.get("controller", True)), None)
+
+
 def workload(pod):
     """deployment/ns/name style label for the thing that owns a pod."""
-    owners = pod.get("owner") or []
-    if not owners:
+    owner = _controller(pod)
+    if not owner:
         return f"{pod['namespace']}/Pod/{pod['name']}"
-    kind, name = owners[0]["kind"], owners[0]["name"]
+    kind, name = owner["kind"], owner["name"]
     if kind == "ReplicaSet":
         kind, name = "Deployment", re.sub(r"-[a-z0-9]{6,10}$", "", name)
     elif kind == "Job":
@@ -271,19 +277,87 @@ def _workload_index(snap):
     return {(kind, w["namespace"], w["name"]): w for key, kind in WORKLOAD_KINDS.items() for w in res.get(key, [])}
 
 
-def _top_owner(objects, pod):
-    """The workload that owns a pod, following ReplicaSet -> Deployment and Job -> CronJob through what was read."""
-    if not pod.get("owner"):
-        return None
-    kind, name = pod["owner"][0]["kind"], pod["owner"][0]["name"]
-    if (kind, pod["namespace"], name) not in objects:
-        return None
+def _top(objects, kind, namespace, name):
+    """Follow controllers (ReplicaSet -> Deployment, Job -> CronJob) through the objects that were read."""
     for _ in range(5):
-        owners = objects.get((kind, pod["namespace"], name), {}).get("owner") or []
-        if not owners or (owners[0]["kind"], pod["namespace"], owners[0]["name"]) not in objects:
+        owner = _controller(objects.get((kind, namespace, name), {}))
+        if not owner or (owner["kind"], namespace, owner["name"]) not in objects:
             break
-        kind, name = owners[0]["kind"], owners[0]["name"]
-    return kind, pod["namespace"], name
+        kind, name = owner["kind"], owner["name"]
+    return kind, namespace, name
+
+
+def _top_owner(objects, pod):
+    """The workload that controls a pod, or None when it was not read."""
+    owner = _controller(pod)
+    if not owner or (owner["kind"], pod["namespace"], owner["name"]) not in objects:
+        return None
+    return _top(objects, owner["kind"], pod["namespace"], owner["name"])
+
+
+def _template_note(objects, key, obj, has_running):
+    """Why a template may differ from what runs, when the objects say so."""
+    kind = key[0]
+    if kind == "CronJob":
+        return f"schedule {obj.get('schedule')}" + (", suspended" if obj.get("suspend") else "")
+    owner = _controller(obj)
+    owned = owner and (owner["kind"], key[1], owner["name"]) in objects
+    reasons = []
+    if kind == "Deployment" and obj.get("paused"):
+        reasons.append("paused")
+    if kind == "StatefulSet" and obj.get("updateStrategy") == "OnDelete":
+        reasons.append("updateStrategy OnDelete")
+    if kind == "Job" and obj.get("suspend"):
+        reasons.append("suspended")
+    if kind == "ReplicaSet" and owned:
+        reasons.append("old revision of Deployment " + owner["name"] if obj.get("replicas") == 0
+                       else "ReplicaSet of Deployment " + owner["name"])
+    elif kind == "Job" and owned:
+        reasons.append(f"Job of {owner['kind']} {owner['name']}")
+    if not reasons:
+        reasons.append("template differs from the running pods" if has_running else "no running pod")
+    return ", ".join(reasons)
+
+
+def _selector_matches(selector, labels):
+    for key, value in (selector.get("matchLabels") or {}).items():
+        if labels.get(key) != value:
+            return False
+    for expr in selector.get("matchExpressions") or []:
+        key, op, values = expr["key"], expr["operator"], expr.get("values") or []
+        if op == "In" and labels.get(key) not in values or op == "NotIn" and key in labels and labels[key] in values \
+                or op == "Exists" and key not in labels or op == "DoesNotExist" and key in labels \
+                or op not in ("In", "NotIn", "Exists", "DoesNotExist"):
+            return False
+    return True
+
+
+def _claim_template_volumes(sts, pvs, running_claims):
+    """Sensitive host-backed volumes a StatefulSet's claim templates can bind or have bound (report, 19 Dec 2026)."""
+    out = []
+    for template in sts.get("claimTemplates") or []:
+        pattern = re.compile(rf"^{re.escape(template['name'])}-{re.escape(sts['name'])}-\d+$")
+        for pv in pvs.values():
+            source = pv["source"]
+            if source["kind"] not in ("hostPath", "local") or not is_sensitive_host_path(source["path"]):
+                continue
+            claim = pv.get("claimRef") or {}
+            bound_here = claim.get("namespace") == sts["namespace"] and bool(pattern.match(claim.get("name") or ""))
+            if bound_here and claim["name"] in running_claims:
+                continue      # reported through the running pod
+            available = pv.get("phase") == "Available" or (not pv.get("phase") and not claim.get("name"))
+            if not bound_here:
+                wanted, have = template.get("storageClassName"), pv.get("storageClassName") or ""
+                if not available or not (wanted == have or (wanted is None and have == "")):
+                    continue
+                if template.get("volumeName") and template["volumeName"] != pv["name"]:
+                    continue
+                if template.get("selector") and not _selector_matches(template["selector"], pv.get("labels") or {}):
+                    continue
+            state = f"bound to claim {claim['name']}" if bound_here else "available"
+            out.append(f"{sts['namespace']}/StatefulSet/{sts['name']} (claim template {template['name']}): "
+                       f"{source['path']} through PersistentVolume {pv['name']} ({source['kind']}, {state})")
+    return out
 
 
 def _review_pod(pod, name, buckets, volumes):
@@ -344,7 +418,16 @@ def check_pods(snap, include_system):
     buckets = defaultdict(list)
     volumes = _storage_index(snap)
     objects = _workload_index(snap)
-    running = set()
+    running = defaultdict(list)
+    seen = set()          # (bucket, item) already reported, with the workload's own label
+
+    def add(found, rename=None):
+        for key, items in found.items():
+            for item in items:
+                if (key, item) not in seen:
+                    seen.add((key, item))
+                    buckets[key].append(rename(item) if rename else item)
+
     for pod in snap["resources"].get("pods", []):
         if _skip_namespace(snap, pod["namespace"], include_system):
             continue
@@ -352,20 +435,23 @@ def check_pods(snap, include_system):
             continue
         owner = _top_owner(objects, pod)
         if owner:
-            running.add(owner)
-        name = f"{pod['namespace']}/{owner[0]}/{owner[2]}" if owner else workload(pod)
-        _review_pod(pod, name, buckets, volumes)
-    # Workload templates without a running pod: a CronJob between runs, a Deployment scaled to 0 (report, 19 Dec 2026).
-    for (kind, namespace, wname), obj in sorted(objects.items()):
-        if _skip_namespace(snap, namespace, include_system) or (kind, namespace, wname) in running:
-            continue
-        if (kind, (obj["owner"] or [{}])[0].get("kind")) in (("ReplicaSet", "Deployment"), ("Job", "CronJob")):
-            continue          # same template as its owner
-        if kind == "Job" and obj.get("finished"):
-            continue
-        note = f"schedule {obj.get('schedule')}" + (", suspended" if obj.get("suspend") else "") \
-            if kind == "CronJob" else "no running pod"
-        _review_pod(obj["template"], f"{namespace}/{kind}/{wname} ({note})", buckets, volumes)
+            running[owner].append(pod)
+        found = defaultdict(list)
+        _review_pod(pod, f"{pod['namespace']}/{owner[0]}/{owner[2]}" if owner else workload(pod), found, volumes)
+        add(found)
+    # Every workload template is checked, so a CronJob between runs, a Deployment scaled to 0 or paused, or an old
+    # ReplicaSet is covered. Findings the running pods already show are not repeated (reports, 19 Dec 2026).
+    templates = [(key, obj, _top(objects, *key)) for key, obj in objects.items()
+                 if not _skip_namespace(snap, key[1], include_system) and not (key[0] == "Job" and obj.get("finished"))]
+    for key, obj, top in sorted(templates, key=lambda t: (t[0] != t[2], t[0])):
+        top_label = f"{top[1]}/{top[0]}/{top[2]}"
+        label = f"{key[1]}/{key[0]}/{key[2]} ({_template_note(objects, key, obj, top in running)})"
+        found = defaultdict(list)
+        _review_pod(obj["template"], top_label, found, volumes)
+        add(found, lambda item: label + item[len(top_label):])
+        if key[0] == "StatefulSet":
+            claims = {c["claimName"] for p in running.get(key, []) for c in p.get("claims", [])}
+            buckets["hostpath-sensitive"] += _claim_template_volumes(obj, volumes[1], claims)
     spec = [
         ("POD-01", "privileged", "critical", "Privileged containers",
          "A privileged container has full access to the node: it can read every other pod's data and take over the host.",

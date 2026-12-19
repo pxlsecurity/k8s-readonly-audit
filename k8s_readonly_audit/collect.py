@@ -39,7 +39,8 @@ NOISY_CONFIGMAPS = re.compile(r"^(kube-root-ca\.crt|extension-apiserver-authenti
 def _meta(item):
     meta = item.get("metadata", {})
     return {"name": meta.get("name", ""), "namespace": meta.get("namespace", ""), "labels": meta.get("labels") or {},
-            "owner": [{"kind": o.get("kind"), "name": o.get("name")} for o in meta.get("ownerReferences") or []]}
+            "owner": [{"kind": o.get("kind"), "name": o.get("name"), "controller": bool(o.get("controller"))}
+                      for o in meta.get("ownerReferences") or []]}
 
 
 def _container(spec):
@@ -87,6 +88,19 @@ def clean_pod(item):
     return out
 
 
+def _claim_template(item):
+    """What decides which PersistentVolume a StatefulSet claim can bind: class, selector and volumeName."""
+    spec = item.get("spec") or {}
+    selector = spec.get("selector") or {}
+    return {"name": (item.get("metadata") or {}).get("name", ""),
+            "storageClassName": spec.get("storageClassName"),          # None: not set; "": no class
+            "selector": {"matchLabels": selector.get("matchLabels") or {},
+                         "matchExpressions": [{"key": e.get("key", ""), "operator": e.get("operator", ""),
+                                               "values": e.get("values") or []}
+                                              for e in selector.get("matchExpressions") or []]} if selector else None,
+            "volumeName": spec.get("volumeName", "")}
+
+
 def _workload_cleaner(kind):
     """A workload object and its pod template, cleaned like a pod, so templates are checked between runs."""
     def clean(item):
@@ -100,6 +114,13 @@ def _workload_cleaner(kind):
             template = spec.get("template") or {}
         if kind in ("Deployment", "StatefulSet", "ReplicaSet"):
             out["replicas"] = spec.get("replicas", 1)
+        if kind == "Deployment":
+            out["paused"] = bool(spec.get("paused"))
+        if kind == "StatefulSet":
+            out["updateStrategy"] = (spec.get("updateStrategy") or {}).get("type") or "RollingUpdate"
+            out["claimTemplates"] = [_claim_template(t) for t in spec.get("volumeClaimTemplates") or []]
+        if kind == "Job":
+            out["suspend"] = bool(spec.get("suspend"))
         if kind == "Job":
             out["finished"] = bool(status.get("completionTime")) or any(
                 c.get("type") in ("Complete", "Failed") and c.get("status") == "True"
@@ -208,6 +229,8 @@ def clean_pv(item):
     out["source"] = {"kind": kind}
     if kind in ("hostPath", "local"):
         out["source"]["path"] = (spec[kind] or {}).get("path", "")
+    out["storageClassName"] = spec.get("storageClassName") or ""
+    out["phase"] = (item.get("status") or {}).get("phase", "")
     return out
 
 
