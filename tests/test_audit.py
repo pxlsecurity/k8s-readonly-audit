@@ -349,3 +349,80 @@ class NamespaceClusterAdmin(unittest.TestCase):
         out = self.run_rbac(roles=[role], rolebindings=[self.rb({"kind": "User", "name": "alice"}, kind="Role")])
         self.assertIn("RBAC-04", [f["id"] for f in out])
         self.assertNotIn("RBAC-03", [f["id"] for f in out])
+
+
+class RuntimeSocketPaths(unittest.TestCase):
+    """Runtime socket aliases fell to POD-06 (reported by musehunt15, 19 Dec 2026)."""
+
+    def ids(self, path):
+        from k8s_readonly_audit import checks
+        snap = {"resources": {"pods": [{
+            "name": "agent-1", "namespace": "shop", "owner": [], "phase": "Running", "hostNetwork": False,
+            "hostPID": False, "hostIPC": False, "hostPaths": [{"path": path}], "serviceAccount": "agent",
+            "automount": False, "containers": [], "initContainers": []}]}}
+        return {f["id"]: f["severity"] for f in checks.check_pods(snap, False) if f["id"] in ("POD-02", "POD-06")}
+
+    def test_runtime_sockets_are_critical(self):
+        for path in ("/run/crio/crio.sock", "/var/run/crio.sock", "/run/podman/podman.sock",
+                     "/var/run/podman/podman.sock", "/run//crio/./crio.sock", "/run/cri-dockerd.sock",
+                     "/var/run/dockershim.sock", "/run/containerd/containerd.sock", "/var/run/docker.sock/"):
+            self.assertEqual(self.ids(path), {"POD-02": "critical"}, path)
+
+    def test_parents_of_runtime_sockets_are_critical(self):
+        for path in ("/", "/run", "/var/run", "/var/run/", "/run/crio", "/var/run/podman", "/var"):
+            self.assertEqual(self.ids(path), {"POD-02": "critical"}, path)
+
+    def test_other_paths_stay_medium(self):
+        for path in ("/opt/data", "/var/log", "/run/user"):
+            self.assertEqual(self.ids(path), {"POD-06": "medium"}, path)
+
+
+class PublicRoleNames(unittest.TestCase):
+    """The public-role exemption was by name only (reported by musehunt15, 19 Dec 2026)."""
+
+    SECRETS = {"apiGroups": [""], "verbs": ["get", "list"], "resources": ["secrets"], "resourceNames": [],
+               "nonResourceURLs": []}
+
+    def run_rbac(self, roles=(), clusterroles=(), rolebindings=(), clusterrolebindings=()):
+        from k8s_readonly_audit import checks
+        snap = {"resources": {"roles": list(roles), "clusterroles": list(clusterroles),
+                              "rolebindings": list(rolebindings), "clusterrolebindings": list(clusterrolebindings)}}
+        return {f["id"]: f for f in checks.check_rbac(snap, False)}
+
+    def ns_binding(self, role, group):
+        return {"name": "b", "namespace": "prod", "roleRef": {"kind": "Role", "name": role},
+                "subjects": [{"kind": "Group", "name": group}]}
+
+    def test_namespaced_role_named_discovery_for_anonymous(self):
+        out = self.run_rbac(roles=[{"name": "system:discovery", "namespace": "prod", "rules": [self.SECRETS]}],
+                            rolebindings=[self.ns_binding("system:discovery", "system:unauthenticated")])
+        self.assertIn("RBAC-01", out)
+        self.assertEqual(out["RBAC-01"]["severity"], "critical")
+
+    def test_namespaced_role_named_basic_user_for_everyone(self):
+        out = self.run_rbac(roles=[{"name": "system:basic-user", "namespace": "prod", "rules": [self.SECRETS]}],
+                            rolebindings=[self.ns_binding("system:basic-user", "system:authenticated")])
+        self.assertIn("RBAC-02", out)
+        self.assertIn("RBAC-06", out)
+
+    def test_real_builtin_public_roles_stay_exempt(self):
+        discovery = {"name": "system:discovery", "rules": [{"apiGroups": [], "verbs": ["get"], "resources": [],
+                                                            "resourceNames": [],
+                                                            "nonResourceURLs": ["/api", "/api/*", "/apis", "/version"]}]}
+        basic = {"name": "system:basic-user", "rules": [{"apiGroups": ["authorization.k8s.io"], "verbs": ["create"],
+                                                         "resources": ["selfsubjectaccessreviews",
+                                                                       "selfsubjectrulesreviews"],
+                                                         "resourceNames": [], "nonResourceURLs": []}]}
+        crbs = [{"name": "d", "roleRef": {"kind": "ClusterRole", "name": "system:discovery"},
+                 "subjects": [{"kind": "Group", "name": "system:unauthenticated"}]},
+                {"name": "u", "roleRef": {"kind": "ClusterRole", "name": "system:basic-user"},
+                 "subjects": [{"kind": "Group", "name": "system:authenticated"}]}]
+        self.assertEqual(self.run_rbac(clusterroles=[discovery, basic], clusterrolebindings=crbs), {})
+
+    def test_builtin_name_with_secrets_is_not_exempt(self):
+        role = {"name": "system:discovery", "rules": [self.SECRETS]}
+        crb = {"name": "d", "roleRef": {"kind": "ClusterRole", "name": "system:discovery"},
+               "subjects": [{"kind": "Group", "name": "system:authenticated"}]}
+        out = self.run_rbac(clusterroles=[role], clusterrolebindings=[crb])
+        self.assertIn("RBAC-02", out)
+        self.assertIn("RBAC-06", out)

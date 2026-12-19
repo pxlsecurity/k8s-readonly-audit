@@ -9,10 +9,38 @@ DEFAULT_PUBLIC_ROLES = {"system:public-info-viewer", "system:discovery", "system
                         "system:service-account-issuer-discovery", "system:openshift:public-info-viewer"}
 DANGEROUS_CAPS = {"SYS_ADMIN", "NET_ADMIN", "SYS_PTRACE", "SYS_MODULE", "DAC_READ_SEARCH", "DAC_OVERRIDE", "SYS_RAWIO",
                   "NET_RAW", "SYS_CHROOT", "BPF", "ALL"}
-SENSITIVE_HOST_PATHS = re.compile(r"^(/|/etc(/.*)?|/root(/.*)?|/proc(/.*)?|/sys(/.*)?|/var/lib/kubelet(/.*)?|"
-                                  r"/var/lib/docker(/.*)?|/var/lib/containerd(/.*)?|/var/run/docker\.sock|"
-                                  r"/run/docker\.sock|/run/containerd(/.*)?|/var/run/containerd(/.*)?|"
-                                  r"/var/run/crio(/.*)?|/etc/kubernetes(/.*)?|/var/lib/etcd(/.*)?|/home(/.*)?)$")
+# Host folders that give control of the node or other workloads' credentials. A hostPath is sensitive when it is one
+# of these, lies inside one, or is a parent that contains one (/, /var, /run). /var/run is the same as /run.
+SENSITIVE_HOST_DIRS = ("/etc", "/root", "/proc", "/sys", "/home", "/etc/kubernetes", "/var/lib/kubelet",
+                       "/var/lib/docker", "/var/lib/containerd", "/var/lib/etcd",
+                       "/run/docker", "/run/containerd", "/run/crio", "/run/podman", "/run/cri-dockerd")
+# Container runtime sockets are matched by file name wherever they sit (report, 19 Dec 2026).
+RUNTIME_SOCKETS = {"docker.sock", "containerd.sock", "crio.sock", "podman.sock", "cri-dockerd.sock",
+                   "dockershim.sock"}
+
+
+def normalise_host_path(path):
+    """Collapse //, resolve . and .. textually, drop a trailing / and map /var/run to /run."""
+    parts = []
+    for part in str(path).split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if parts:
+                parts.pop()
+            continue
+        parts.append(part)
+    if parts[:2] == ["var", "run"]:
+        parts = parts[1:]
+    return "/" + "/".join(parts)
+
+
+def is_sensitive_host_path(path):
+    norm = normalise_host_path(path)
+    if norm.rsplit("/", 1)[-1] in RUNTIME_SOCKETS:
+        return True
+    prefix = norm.rstrip("/") + "/"
+    return any(norm == d or norm.startswith(d + "/") or d.startswith(prefix) for d in SENSITIVE_HOST_DIRS)
 
 
 # The matching recommendations of the CIS Kubernetes Benchmark (section 5, Policies; numbering of v1.9 and v1.10).
@@ -71,6 +99,31 @@ def _grants(rule, verbs, resources):
     return verb_ok and res_ok
 
 
+# What the built-in public roles legitimately hold: reads of non-sensitive resources and the self-review checks.
+PUBLIC_READ_VERBS = {"get", "list", "watch"}
+SELF_REVIEW_RESOURCES = {"selfsubjectaccessreviews", "selfsubjectrulesreviews", "selfsubjectreviews"}
+SENSITIVE_READ_RESOURCES = ("secrets", "nodes/proxy", "pods/exec", "pods/attach", "pods/portforward",
+                            "serviceaccounts/token")
+
+
+def _is_harmless_public_role(role):
+    """True when a role only reads non-sensitive things, as the built-in discovery roles do."""
+    if role is None:
+        return True       # dangling reference: it grants nothing
+    for rule in role["rules"]:
+        verbs, resources = set(rule.get("verbs") or []), set(rule.get("resources") or [])
+        if "*" in verbs or "*" in resources:
+            return False
+        if resources & set(SENSITIVE_READ_RESOURCES):
+            return False
+        if verbs <= PUBLIC_READ_VERBS:
+            continue
+        if verbs <= {"create"} and resources and resources <= SELF_REVIEW_RESOURCES:
+            continue
+        return False
+    return True
+
+
 def check_rbac(snap, include_system):
     res = snap["resources"]
     roles = {("ClusterRole", "", r["name"]): r for r in res.get("clusterroles", [])}
@@ -88,11 +141,17 @@ def check_rbac(snap, include_system):
             # Only the built-in ClusterRole is exempt below; a namespaced Role that happens to be named
             # cluster-admin is checked like any other role.
             builtin_admin = ref["kind"] == "ClusterRole" and ref["name"] == "cluster-admin"
+            builtin_system = ref["kind"] == "ClusterRole" and ref["name"].startswith("system:")
+            # The public-role exemption needs the real ClusterRole with harmless rules, not just the name
+            # (report, 19 Dec 2026).
+            public_ok = ref["kind"] == "ClusterRole" and ref["name"] in DEFAULT_PUBLIC_ROLES \
+                and _is_harmless_public_role(role)
+            to_everyone = subject["name"] in ("system:authenticated", "system:serviceaccounts")
             system = _is_system_subject(subject)
-            if subject["name"] in ("system:anonymous", "system:unauthenticated") and ref["name"] not in DEFAULT_PUBLIC_ROLES:
+            if subject["name"] in ("system:anonymous", "system:unauthenticated") and not public_ok:
                 anonymous.append(label)
                 continue
-            if subject["name"] in ("system:authenticated", "system:serviceaccounts") and ref["name"] not in DEFAULT_PUBLIC_ROLES:
+            if to_everyone and not public_ok:
                 everyone.append(label)
             # cluster-admin is reported here only. A RoleBinding to it gives every right in that namespace, and the
             # RBAC-04/05/06 legs below skip cluster-admin, so it must not be limited to cluster scope (report,
@@ -103,7 +162,7 @@ def check_rbac(snap, include_system):
                               else f"{label}: full administrator rights in this namespace")
             if subject["kind"] == "ServiceAccount" and subject["name"] == "default" and (include_system or not system):
                 default_sa.append(label)
-            if role is None or (system and not include_system) or ref["name"].startswith("system:") and not include_system:
+            if role is None or (system and not include_system) or builtin_system and not include_system and not to_everyone:
                 continue
             for rule in role["rules"]:
                 if "*" in rule["verbs"] and "*" in rule["resources"] and not builtin_admin:
@@ -180,7 +239,7 @@ def check_pods(snap, include_system):
         if pod["hostIPC"]:
             buckets["host-ns"].append(f"{name}: hostIPC")
         for mount in pod["hostPaths"]:
-            key = "hostpath-sensitive" if SENSITIVE_HOST_PATHS.match(mount["path"].rstrip("/") or "/") else "hostpath"
+            key = "hostpath-sensitive" if is_sensitive_host_path(mount["path"]) else "hostpath"
             buckets[key].append(f"{name}: {mount['path']}")
         if pod["serviceAccount"] == "default" and pod["automount"] is not False:
             buckets["default-token"].append(name)
